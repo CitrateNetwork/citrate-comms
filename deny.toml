@@ -8,8 +8,10 @@
 # reviewed `[advisories] ignore` entries here — never a continue-on-error step.
 # This ignore list is the ONLY accepted list: cargo deny reads it on every PR, and the
 # release workflow's `cargo audit` reads it through scripts/ci/accepted_advisories.sh.
-# One entry per line. A time-boxed entry is a table whose reason carries
-# `EXPIRES YYYY-MM-DD`; after that date both gates fail until it is decided again.
+# One entry per line, either `"RUSTSEC-…",` or `{ id = "RUSTSEC-…", reason = "…" },`
+# (other shapes, GHSA ids and crate entries fail the release audit closed). A time-boxed
+# entry carries exactly one `EXPIRES YYYY-MM-DD` in its reason; after that date both
+# gates fail until it is decided again.
 
 [advisories]
 version = 2
