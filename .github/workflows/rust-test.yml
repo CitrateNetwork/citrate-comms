@@ -23,17 +23,21 @@ concurrency:
 jobs:
   cargo-test:
     name: cargo test (workspace)
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: on ubuntu-26.04 (GCC 15) the vendored rocksdb 8.10 C++
+    # does not compile (missing <cstdint>). 24.04 matches the Linux build host the
+    # suite is verified on; move when the rocksdb crate is bumped.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # clang/libclang: rocksdb bindgen (comms-core at-rest store).
       # libfontconfig1-dev: the Slint desktop client (comms-client).
+      # libdbus-1-dev: the OS keyring backend (keyring -> dbus-secret-service).
       - name: Native build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev libfontconfig1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends clang libclang-dev libfontconfig1-dev libdbus-1-dev pkg-config
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
