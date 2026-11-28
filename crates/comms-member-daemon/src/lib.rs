@@ -14,24 +14,25 @@
 //! Single-owner note: the relay excludes the sender from delivery, so a lone owner's messages are
 //! not echoed back — meaningful traffic requires ≥2 members, which the round-trip test exercises.
 
-use comms_core::identity::{EthWallet, SiweMessage};
+use comms_core::identity::EthWallet;
 use comms_core::mls::{GroupHandle, MlsMember};
 use comms_core::rbac;
 use comms_proto::{
     ClaimSubmission, Envelope, EnvelopeKind, EpochId, GroupId, KeyPackagePublication, Role,
-    RoleAssertion, WalletAddress, CITRATE_CHAIN_ID,
+    RoleAssertion, WalletAddress,
 };
 
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 pub mod client;
+pub mod grants;
 pub mod ipc;
 pub mod persist;
 pub mod relay;
 pub mod server;
 
-use relay::{InProcessRelay, Relay};
+use relay::{InProcessRelay, LinkStatus, Relay, SessionSigner};
 
 /// A member-daemon error. `Display` is safe to surface over the IPC.
 #[derive(Debug, thiserror::Error)]
@@ -118,13 +119,154 @@ pub struct MemberDaemon {
     /// `Some` = snapshot every MLS + registry mutation to an encrypted file and rehydrate
     /// it on startup.
     persist: Option<PersistCtx>,
+    /// GC-2: why recent incoming role grants were refused (newest last, bounded by
+    /// [`GRANT_LOG_CAP`]). In memory only.
+    grant_log: Vec<String>,
     /// Envelopes already fetched from the relay but not yet consumed: a `poll_messages(g1)` that
     /// drains a Commit or Application for `g2`, or a Welcome for a group not joined yet. `fetch`
     /// DRAINS the relay session, so without this buffer those envelopes were silently dropped —
     /// a second group's traffic was lost to the first group's poll, and an unrelated poll ate a
-    /// pending Welcome. In-memory only (the relay already delivered them once); bounded by
+    /// pending Welcome. Persisted with the rest of the encrypted state (GC-1): the relay already
+    /// handed these over and deleted its copy, so a daemon restart must not lose them. Bounded by
     /// [`INBOX_CAP`].
     inbox: Vec<Envelope>,
+    /// comms #51 item 1 / #55 review: per group, a window of the most recently consumed
+    /// envelopes (processed, even if processing failed, or joined from) as
+    /// `group_seq -> BLAKE3(ciphertext)`. The relay resends what it never saw acknowledged; only
+    /// an EXACT copy (same seq and same ciphertext) is dropped. New mail under a reused number
+    /// (a relay store reset or move) differs in ciphertext, is delivered, and resets the window.
+    /// Persisted on every change.
+    consumed: std::collections::BTreeMap<GroupId, ConsumedWindow>,
+    /// Envelopes dropped on receipt, by reason.
+    drops: DeliveryDrops,
+}
+
+/// Per-group window of consumed envelopes: `group_seq -> BLAKE3(ciphertext)` (comms #55).
+type ConsumedWindow = std::collections::BTreeMap<u64, [u8; 32]>;
+
+/// How many consumed envelopes a group's window keeps. Resends are of recent, unacknowledged
+/// deliveries, so a copy older than this is not expected; one would be processed again (and
+/// counted unreadable by MLS), never silently dropped.
+const CONSUMED_WINDOW: usize = 1024;
+
+fn ct_hash(e: &Envelope) -> [u8; 32] {
+    *blake3::hash(&e.ciphertext).as_bytes()
+}
+
+/// Is `e` an exact copy of something in `w`?
+fn is_copy(w: Option<&ConsumedWindow>, e: &Envelope) -> bool {
+    match (w, e.group_seq) {
+        (Some(w), Some(s)) => w.get(&s) == Some(&ct_hash(e)),
+        _ => false,
+    }
+}
+
+/// Record `e` as consumed in `w`. A different ciphertext under a number already in the window
+/// means the relay renumbered (store reset or move): the old window no longer describes this log
+/// and is cleared.
+fn record_consumed(w: &mut ConsumedWindow, e: &Envelope) {
+    let Some(s) = e.group_seq else { return };
+    let h = ct_hash(e);
+    if w.get(&s).is_some_and(|old| *old != h) {
+        w.clear();
+    }
+    w.insert(s, h);
+    while w.len() > CONSUMED_WINDOW {
+        w.pop_first();
+    }
+}
+
+/// Envelopes dropped on receipt, by reason (comms #55 review).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeliveryDrops {
+    /// An exact copy (same group, seq and ciphertext) of something already consumed or held.
+    pub copies: u64,
+    /// Could not be processed (decrypt or decode failed); surfaced as a poll error.
+    pub unreadable: u64,
+}
+
+/// What [`MemberDaemon::rehydrate`] rebuilds from a state file: the MLS member, the groups, the
+/// inbox and the per-group consumed marks.
+type Rehydrated = (
+    MlsMember,
+    Vec<GroupState>,
+    Vec<Envelope>,
+    std::collections::BTreeMap<GroupId, ConsumedWindow>,
+);
+
+/// Upper bound on [`MemberDaemon::grant_log`].
+const GRANT_LOG_CAP: usize = 64;
+
+/// GC-2: a member's role as every client derives it: the group-context owner is `Owner`,
+/// anyone else has their roster role (a stale `Owner` in the roster reads as `Admin`).
+fn effective_role(g: &GroupState, who: WalletAddress) -> Role {
+    if g.handle.owner() == Some(who.0) {
+        return Role::Owner;
+    }
+    match g.members.iter().find(|m| m.wallet == who).map(|m| m.role) {
+        Some(Role::Owner) => Role::Admin,
+        Some(r) => r,
+        None => Role::Guest,
+    }
+}
+
+/// GC-2: after an ownership change, the new owner is `Owner` and the previous one `Admin`.
+fn apply_owner_change(g: &mut GroupState, before: Option<[u8; 20]>, after: Option<[u8; 20]>) {
+    for m in g.members.iter_mut() {
+        if Some(m.wallet.0) == after {
+            m.role = Role::Owner;
+        } else if Some(m.wallet.0) == before {
+            m.role = Role::Admin;
+        }
+    }
+}
+
+/// GC-2: check an incoming grant (decrypted from `sender`'s authenticated MLS message)
+/// against the group owner and this member's roster. Returns why it is refused.
+fn check_grant(
+    g: &GroupState,
+    gid: GroupId,
+    sender: WalletAddress,
+    a: &RoleAssertion,
+    now: u64,
+) -> Result<(), String> {
+    let owner = g
+        .handle
+        .owner()
+        .ok_or("role grants not available for this group (created before 0.6.0)")?;
+    rbac::verify_role_assertion(a, now).map_err(|e| format!("role grant refused: {e}"))?;
+    if a.scope != Some(gid) {
+        return Err("role grant for another group".into());
+    }
+    if a.issuer != sender {
+        return Err("role grant not sent by its issuer".into());
+    }
+    let issuer_role = effective_role(g, a.issuer);
+    if !rbac::can(issuer_role, rbac::Capability::AssignRole) {
+        return Err(format!("role grant from non-admin {}", a.issuer.to_hex()));
+    }
+    // Admin gates money-adjacent surfaces (a group's FL offers are shown only from an owner or
+    // admin), so making an admin is the owner's alone (#49 review).
+    if a.role == Role::Admin && a.issuer.0 != owner {
+        return Err("only the owner grants Admin".into());
+    }
+    // ... and only the owner takes it away (comms #51): the subject's current role here is Admin.
+    if effective_role(g, a.subject) == Role::Admin && a.role != Role::Admin && a.issuer.0 != owner {
+        return Err("only the owner demotes an Admin".into());
+    }
+    if !rbac::can_grant(issuer_role, a.role) {
+        return Err(format!(
+            "role grant exceeds the issuer's role ({issuer_role:?} cannot grant {:?})",
+            a.role
+        ));
+    }
+    if a.subject.0 == owner {
+        return Err("the owner's role changes only by an ownership transfer".into());
+    }
+    if !g.members.iter().any(|m| m.wallet == a.subject) {
+        return Err("role grant for someone who is not a member".into());
+    }
+    Ok(())
 }
 
 /// Upper bound on [`MemberDaemon::inbox`]: oldest envelopes beyond it are dropped, so a group that is
@@ -223,11 +365,13 @@ impl MemberDaemon {
             None => None,
         };
 
-        let (mls, groups) = match restored {
+        let (mls, groups, inbox, consumed) = match restored {
             Some(mg) => mg,
             None => (
                 MlsMember::new(&identity).map_err(|e| DaemonError::Mls(e.to_string()))?,
                 Vec::new(),
+                Vec::new(),
+                std::collections::BTreeMap::new(),
             ),
         };
 
@@ -238,6 +382,15 @@ impl MemberDaemon {
         login(relay.as_mut(), &wallet, &domain, d_now)?;
         d_now += 1;
         publish_kp(relay.as_mut(), &wallet, &mls, &domain, d_now)?;
+        // A networked relay signs in again by itself after a redial (in the background, so no
+        // request waits on it). It gets its own copy of the comms key, in this process only.
+        let signer_wallet = EthWallet::from_secret_key(&wallet.secret_bytes())
+            .map_err(|e| DaemonError::Relay(e.to_string()))?;
+        relay.set_session_signer(SessionSigner {
+            domain: domain.clone(),
+            address: wallet.address(),
+            sign: std::sync::Arc::new(move |m| signer_wallet.sign_siwe(m)),
+        });
 
         let daemon = MemberDaemon {
             domain,
@@ -247,7 +400,10 @@ impl MemberDaemon {
             groups,
             now: d_now + 1,
             persist,
-            inbox: Vec::new(),
+            grant_log: Vec::new(),
+            inbox,
+            consumed,
+            drops: DeliveryDrops::default(),
         };
         daemon.persist_state()?;
         Ok(daemon)
@@ -256,7 +412,13 @@ impl MemberDaemon {
     /// Rebuild the MLS member + group registry from a decrypted, identity-verified
     /// [`persist::StateFile`]. Each group is reloaded from the rehydrated keystore via
     /// `MlsGroup::load` — no re-create, no new epoch.
-    fn rehydrate(state: persist::StateFile) -> Result<(MlsMember, Vec<GroupState>), DaemonError> {
+    fn rehydrate(state: persist::StateFile) -> Result<Rehydrated, DaemonError> {
+        let inbox = state.inbox;
+        let consumed = state
+            .consumed
+            .into_iter()
+            .map(|(g, w)| (g, w.into_iter().collect()))
+            .collect();
         let mls = MlsMember::restore(&state.identity, &state.sig_pubkey, &state.mls_snapshot)
             .map_err(|e| DaemonError::Mls(e.to_string()))?;
         let mut groups = Vec::with_capacity(state.groups.len());
@@ -280,7 +442,7 @@ impl MemberDaemon {
                     .collect(),
             });
         }
-        Ok((mls, groups))
+        Ok((mls, groups, inbox, consumed))
     }
 
     /// Snapshot MLS secrets + the group registry to the encrypted state file. No-op
@@ -313,14 +475,150 @@ impl MemberDaemon {
                     .collect(),
             })
             .collect();
-        let state = persist::StateFile::new(
+        let mut state = persist::StateFile::new(
             self.wallet.address().0.to_vec(),
             self.mls.sig_pubkey(),
             mls_snapshot,
             groups,
         );
+        state.inbox = self.inbox.clone();
+        state.consumed = self
+            .consumed
+            .iter()
+            .map(|(g, w)| (*g, w.iter().map(|(s, h)| (*s, *h)).collect()))
+            .collect();
         persist::write_state(&ctx.dir, &ctx.key, &state)
             .map_err(|e| DaemonError::Persist(e.to_string()))
+    }
+
+    /// GC-2: sign a role grant for `member` in `gid` with this member's comms key and send it
+    /// to the group as an MLS application message. Every member verifies it against the
+    /// group owner (the authenticated group-context extension) and its own roster before
+    /// applying it.
+    pub fn grant_role(
+        &mut self,
+        gid: GroupId,
+        member: WalletAddress,
+        role: Role,
+        not_after: Option<u64>,
+    ) -> Result<(), DaemonError> {
+        let me = self.wallet.address();
+        let gi = self
+            .groups
+            .iter()
+            .position(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let g = &self.groups[gi];
+        let owner = g.handle.owner().ok_or_else(|| {
+            DaemonError::Rbac(
+                "role grants not available for this group (created before 0.6.0)".into(),
+            )
+        })?;
+        if member.0 == owner {
+            return Err(DaemonError::Rbac(
+                "the owner's role changes only by an ownership transfer".into(),
+            ));
+        }
+        if !g.members.iter().any(|m| m.wallet == member) {
+            return Err(DaemonError::NoMember(hex::encode(member.0)));
+        }
+        let my_role = effective_role(g, me);
+        if role == Role::Admin && me.0 != owner {
+            return Err(DaemonError::Rbac("only the owner grants Admin".into()));
+        }
+        if effective_role(g, member) == Role::Admin && role != Role::Admin && me.0 != owner {
+            return Err(DaemonError::Rbac("only the owner demotes an Admin".into()));
+        }
+        // Signed with this member's COMMS key (the device-sealed comms identity, planset
+        // 2026-11-07-v060 02 §5), not the custody wallet. The anti-escalation rule (`can_grant`)
+        // is checked here and again by every receiver.
+        //
+        // No grant `generation` (that is `sign_group_grant`, for the relay's membership ops):
+        // inside the group, MLS stops replay and receivers require issuer == authenticated
+        // sender, so a generation would add nothing here.
+        let a =
+            rbac::sign_role_assertion(&self.wallet, my_role, member, role, Some(gid), not_after)
+                .map_err(|e| DaemonError::Rbac(e.to_string()))?;
+        self.send(gid, &grants::encode_grant_message(&a))?;
+        // Applied locally only once the grant went out (#49 review P3).
+        if let Some(m) = self.groups[gi]
+            .members
+            .iter_mut()
+            .find(|m| m.wallet == member)
+        {
+            m.role = role;
+        }
+        Ok(())
+    }
+
+    /// GC-2: hand `gid` to `new_owner` (a current member). Only the current owner can.
+    pub fn transfer_ownership(
+        &mut self,
+        gid: GroupId,
+        new_owner: WalletAddress,
+    ) -> Result<(), DaemonError> {
+        let me = self.wallet.address();
+        let now = self.tick();
+        let gi = self
+            .groups
+            .iter()
+            .position(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let (commit, epoch, recipients) = {
+            let mls = &self.mls;
+            let g = &mut self.groups[gi];
+            let owner = g.handle.owner().ok_or_else(|| {
+                DaemonError::Rbac(
+                    "role grants not available for this group (created before 0.6.0)".into(),
+                )
+            })?;
+            if owner != me.0 {
+                return Err(DaemonError::Rbac(
+                    "only the group owner can transfer it".into(),
+                ));
+            }
+            if !g.members.iter().any(|m| m.wallet == new_owner) {
+                return Err(DaemonError::NoMember(hex::encode(new_owner.0)));
+            }
+            let commit = g
+                .handle
+                .transfer_owner(mls, new_owner.0)
+                .map_err(|e| DaemonError::Mls(e.to_string()))?;
+            g.epoch = g.handle.epoch();
+            apply_owner_change(g, Some(owner), Some(new_owner.0));
+            (commit, g.epoch, g.recipients(me))
+        };
+        self.persist_state()?;
+        submit_commit(self.relay.as_mut(), gid, me, epoch, commit, recipients, now)
+    }
+
+    /// Tests only: a group made the pre-0.6.0 way (no owner extension).
+    #[cfg(test)]
+    pub(crate) fn create_group_without_owner_for_test(
+        &mut self,
+        name: &str,
+    ) -> Result<GroupId, DaemonError> {
+        self.create_group_inner(name.to_string(), false)
+    }
+
+    /// GC-2: the group's owner as the authenticated group context names it (`None` for a
+    /// group created before 0.6.0, where role grants are not available).
+    pub fn group_owner(&self, gid: GroupId) -> Option<WalletAddress> {
+        self.groups
+            .iter()
+            .find(|g| g.id == gid)
+            .and_then(|g| g.handle.owner())
+            .map(WalletAddress)
+    }
+
+    /// GC-2: why recent incoming role grants were refused (newest last, bounded).
+    /// comms #55 review: envelopes dropped on receipt, by reason (counters since start).
+    pub fn delivery_drops(&self) -> DeliveryDrops {
+        self.drops
+    }
+
+    pub fn grant_rejections(&self) -> Vec<String> {
+        self.grant_log.clone()
     }
 
     /// The owner's wallet address.
@@ -335,10 +633,18 @@ impl MemberDaemon {
 
     /// Create a group owned by this member. Returns its stable [`GroupId`].
     pub fn create_group(&mut self, name: impl Into<String>) -> Result<GroupId, DaemonError> {
-        let handle = self
-            .mls
-            .create_group()
-            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        self.create_group_inner(name.into(), true)
+    }
+
+    /// `owned`: name this member as owner in the group context (GC-2). Always true outside
+    /// tests; `false` reproduces a group made before 0.6.0.
+    fn create_group_inner(&mut self, name: String, owned: bool) -> Result<GroupId, DaemonError> {
+        let handle = if owned {
+            self.mls.create_group_owned(self.wallet.address().0)
+        } else {
+            self.mls.create_group()
+        }
+        .map_err(|e| DaemonError::Mls(e.to_string()))?;
         let gid = GroupId(*blake3::hash(&handle.group_id()).as_bytes());
         let now = self.tick();
         self.relay
@@ -346,7 +652,7 @@ impl MemberDaemon {
             .map_err(|e| DaemonError::Relay(e.to_string()))?;
         self.groups.push(GroupState {
             id: gid,
-            name: name.into(),
+            name,
             handle,
             epoch: 0,
             members: vec![MemberInfo {
@@ -399,7 +705,10 @@ impl MemberDaemon {
         // Everything else that was fetched stays buffered for the op that consumes it.
         self.stash(all);
         match self.join_with_welcome(gid, &welcome.ciphertext, name.into()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.mark_consumed(&welcome);
+                Ok(())
+            }
             Err(e) => {
                 // Keep the Welcome so a retry (e.g. after a transient relay error fetching the
                 // tree) can still use it.
@@ -431,7 +740,10 @@ impl MemberDaemon {
                 continue;
             }
             match self.join_with_welcome(e.group_id, &e.ciphertext, String::new()) {
-                Ok(()) => joined.push(e.group_id),
+                Ok(()) => {
+                    self.mark_consumed(&e);
+                    joined.push(e.group_id)
+                }
                 // A Welcome we cannot process is not retried forever; surface the first failure
                 // if nothing at all could be joined.
                 Err(err) => {
@@ -443,6 +755,16 @@ impl MemberDaemon {
         match (joined.is_empty(), first_err) {
             (true, Some(err)) => Err(err),
             _ => Ok(joined),
+        }
+    }
+
+    /// Record that `e` was consumed (comms #51 item 1), and persist the mark.
+    fn mark_consumed(&mut self, e: &Envelope) {
+        if e.group_seq.is_some() {
+            record_consumed(self.consumed.entry(e.group_id).or_default(), e);
+            if let Err(err) = self.persist_state() {
+                eprintln!("member-daemon: could not persist the consumed mark, will retry: {err}");
+            }
         }
     }
 
@@ -496,24 +818,74 @@ impl MemberDaemon {
 
     /// Everything waiting for this member: envelopes an earlier op fetched but did not consume,
     /// then whatever the relay has delivered since (in delivery order).
+    ///
+    /// GC-1 review P2: newly fetched envelopes go into the persisted inbox first, and only then
+    /// is the relay told it may delete them, so a crash or a dropped socket anywhere in between
+    /// leaves the relay's copy in place and it is sent again.
     fn take_inbox(&mut self) -> Vec<Envelope> {
         let me = self.wallet.address();
-        let mut all = std::mem::take(&mut self.inbox);
-        all.extend(self.relay.fetch(&me));
-        all
+        let mut fresh = self.relay.fetch(&me);
+        // comms #51 item 1: drop copies the relay resent (no ack reached it): already consumed,
+        // already in the inbox, or twice in this batch. The ack below still covers them.
+        let acked_copies = !fresh.is_empty();
+        let mut seen: std::collections::BTreeSet<(GroupId, u64, [u8; 32])> = self
+            .inbox
+            .iter()
+            .filter_map(|e| e.group_seq.map(|s| (e.group_id, s, ct_hash(e))))
+            .collect();
+        let before = fresh.len();
+        fresh.retain(|e| match e.group_seq {
+            Some(s) => {
+                !is_copy(self.consumed.get(&e.group_id), e)
+                    && seen.insert((e.group_id, s, ct_hash(e)))
+            }
+            None => true,
+        });
+        let copies = (before - fresh.len()) as u64;
+        if copies > 0 {
+            self.drops.copies += copies;
+            eprintln!("member-daemon: dropped {copies} resent cop(ies) of consumed or held mail");
+        }
+        if fresh.is_empty() && acked_copies {
+            if let Err(e) = self.relay.ack_delivered() {
+                eprintln!("member-daemon: relay ack failed, it will resend: {e}");
+            }
+        }
+        if !fresh.is_empty() {
+            self.inbox.extend(fresh);
+            match self.persist_state() {
+                Ok(()) => {
+                    if let Err(e) = self.relay.ack_delivered() {
+                        eprintln!("member-daemon: relay ack failed, it will resend: {e}");
+                    }
+                }
+                Err(e) => eprintln!("member-daemon: inbox not persisted, not acknowledging: {e}"),
+            }
+        }
+        std::mem::take(&mut self.inbox)
     }
 
     /// Put fetched-but-unconsumed envelopes back, keeping only those a later op can still use: any
     /// envelope for a group we are in (another group's poll consumes it), and Welcomes for groups
     /// we have not joined (join candidates). Anything else could never be consumed and is dropped.
+    ///
+    /// GC-1: whenever the inbox changes here it is persisted, so fetched-but-unconsumed mail
+    /// survives a daemon restart. A failed write is logged and left for the next persist (the
+    /// envelopes stay in memory meanwhile).
     fn stash(&mut self, envs: Vec<Envelope>) {
         let groups = &self.groups;
+        let before = self.inbox.len();
         self.inbox.extend(envs.into_iter().filter(|e| {
             groups.iter().any(|g| g.id == e.group_id) || e.kind == EnvelopeKind::Welcome
         }));
         if self.inbox.len() > INBOX_CAP {
             let excess = self.inbox.len() - INBOX_CAP;
             self.inbox.drain(..excess);
+        }
+        if self.inbox.len() != before {
+            if let Err(e) = self.persist_state() {
+                eprintln!("member-daemon: could not persist the inbox, will retry: {e}");
+            }
         }
     }
 
@@ -545,11 +917,17 @@ impl MemberDaemon {
     }
 
     /// **INVITE-S2 (owner revokes).** Tombstone a previously-minted invite so every later
-    /// redeem of it fails closed.
-    pub fn revoke_invite(&mut self, token_hash: [u8; 32]) -> Result<(), DaemonError> {
+    /// redeem of it fails closed. With `report_used`, an invite that was already redeemed is
+    /// refused with the relay's `INVITE_ALREADY_USED` message (passed through as
+    /// [`DaemonError::Relay`]).
+    pub fn revoke_invite(
+        &mut self,
+        token_hash: [u8; 32],
+        report_used: bool,
+    ) -> Result<(), DaemonError> {
         let caller = self.wallet.address();
         self.relay
-            .revoke_invite(caller, token_hash)
+            .revoke_invite(caller, token_hash, report_used)
             .map_err(DaemonError::Relay)
     }
 
@@ -717,6 +1095,11 @@ impl MemberDaemon {
             let recipients = g.recipients(owner);
             (ct, g.epoch, recipients)
         };
+        // `create_message` ratcheted the MLS message-generation state. Persist it BEFORE the
+        // relay sees the ciphertext: if the relay took it but the answer was lost, or the daemon
+        // died right after submitting, a restart must not encrypt again under the same
+        // generation. A failed submit then only skips a generation, which receivers tolerate.
+        self.persist_state()?;
         self.relay
             .submit_as(
                 owner,
@@ -732,9 +1115,6 @@ impl MemberDaemon {
                 now,
             )
             .map_err(|e| DaemonError::Relay(e.to_string()))?;
-        // `create_message` ratcheted the MLS message-generation state; persist so a
-        // restart does not reuse a generation (which would reuse an AEAD nonce).
-        self.persist_state()?;
         Ok(())
     }
 
@@ -750,12 +1130,16 @@ impl MemberDaemon {
             return Err(DaemonError::NoGroup(hex::encode(gid.0)));
         }
         let envs = self.take_inbox();
+        let now = self.tick();
+        let mut rejected: Vec<String> = Vec::new();
         let mut out = Vec::new();
         let mut changed = false;
         // Envelopes for OTHER groups (and anything left after a failure) go back to the inbox
         // instead of being dropped: `fetch` drained them from the relay session.
         let mut keep = Vec::new();
         let mut failure = None;
+        let mut window = self.consumed.get(&gid).cloned().unwrap_or_default();
+        let mut window_changed = false;
         {
             let mls = &self.mls;
             let g = self
@@ -769,15 +1153,30 @@ impl MemberDaemon {
                     keep.push(e);
                     continue;
                 }
+                // comms #51 item 1 / #55: an exact copy of something already consumed is
+                // dropped unread; anything else is recorded as consumed before processing.
+                if is_copy(Some(&window), &e) {
+                    self.drops.copies += 1;
+                    continue;
+                }
+                if e.group_seq.is_some() {
+                    record_consumed(&mut window, &e);
+                    window_changed = true;
+                }
                 match e.kind {
                     EnvelopeKind::Commit => {
                         // Merge an incoming membership commit (e.g. a self-admitted joiner).
+                        let owner_before = g.handle.owner();
                         if let Err(err) = g.handle.process_commit(mls, &e.ciphertext) {
                             failure = Some(DaemonError::Mls(err.to_string()));
                             break;
                         }
                         g.epoch = g.handle.epoch();
                         reconcile_roster(g);
+                        let owner_after = g.handle.owner();
+                        if owner_after != owner_before {
+                            apply_owner_change(g, owner_before, owner_after);
+                        }
                         changed = true;
                     }
                     EnvelopeKind::Application => {
@@ -807,6 +1206,22 @@ impl MemberDaemon {
                                 break;
                             }
                         };
+                        // GC-2: a role grant is applied (or refused), never shown as chat.
+                        if let Some(parsed) = grants::decode_grant_message(&body) {
+                            match parsed
+                                .and_then(|a| check_grant(g, gid, sender, &a, now).map(|()| a))
+                            {
+                                Ok(a) => {
+                                    if let Some(m) =
+                                        g.members.iter_mut().find(|m| m.wallet == a.subject)
+                                    {
+                                        m.role = a.role;
+                                    }
+                                }
+                                Err(why) => rejected.push(why),
+                            }
+                            continue;
+                        }
                         out.push(Msg {
                             group: gid,
                             sender,
@@ -821,7 +1236,24 @@ impl MemberDaemon {
             // after it are kept for the next poll.
             keep.extend(iter);
         }
+        if !window.is_empty() {
+            self.consumed.insert(gid, window);
+        }
+        if failure.is_some() {
+            // Dropped as unreadable (distinct from a copy): the poll reports it.
+            self.drops.unreadable += 1;
+        }
+        // Persist the consumed window on every advance (#55 review).
+        changed |= window_changed;
         self.stash(keep);
+        for why in rejected {
+            eprintln!("member-daemon: {why}");
+            self.grant_log.push(why);
+        }
+        if self.grant_log.len() > GRANT_LOG_CAP {
+            let excess = self.grant_log.len() - GRANT_LOG_CAP;
+            self.grant_log.drain(..excess);
+        }
         // Processing advanced the inbound ratchet / epoch; persist so the restored state
         // reflects what was already consumed. Skip the write if nothing changed.
         if changed {
@@ -1008,11 +1440,58 @@ impl MemberDaemon {
     pub fn relay_connected(&self) -> bool {
         self.relay.is_connected()
     }
+
+    /// The relay link's state while it is down: when it next redials and why the last try failed.
+    pub fn relay_link_status(&self) -> LinkStatus {
+        self.relay.link_status()
+    }
+
+    /// Finish a session the relay's background supervisor redialed and signed in on its own:
+    /// republish this member's KeyPackage, exactly as at startup, then tell the relay the session is
+    /// fully up (only then does its backoff start again from the minimum). The relay sends any mail
+    /// still unacknowledged again at sign-in, so nothing delivered while the link was down is lost.
+    /// A no-op while nothing was redialed, and for the in-process relay. Never blocks on a redial:
+    /// that runs in the background, and a down link fails relayed ops at once.
+    pub fn ensure_relay(&mut self) {
+        if !self.relay.take_fresh_session() {
+            return;
+        }
+        self.now = self.now.max(wall_ms()) + 1;
+        match publish_kp(
+            self.relay.as_mut(),
+            &self.wallet,
+            &self.mls,
+            &self.domain,
+            self.now,
+        ) {
+            Ok(()) => {
+                self.now += 1;
+                self.relay.session_ready();
+                if let Err(e) = self.persist_state() {
+                    eprintln!("comms-member-daemon: saving state after reconnect: {e}");
+                }
+                eprintln!("comms-member-daemon: relay reconnected");
+            }
+            Err(e) => {
+                let why = format!("republishing the key package after reconnect failed: {e}");
+                eprintln!("comms-member-daemon: relay {why}");
+                self.relay.mark_down(&why);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Relay handshake helpers (mirrors comms-client::backend's login/publish_kp/submit/onboard).
 // ---------------------------------------------------------------------------
+
+/// Wall-clock milliseconds since the Unix epoch (0 if the clock is before it).
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// SIWE login: the wallet signs the relay's challenge nonce.
 pub fn login(
@@ -1021,18 +1500,8 @@ pub fn login(
     domain: &str,
     now: u64,
 ) -> Result<(), DaemonError> {
-    let nonce = relay.issue_challenge(now);
-    let msg = SiweMessage {
-        domain: domain.into(),
-        address: w.address(),
-        statement: "Sign in to citrate-comms".into(),
-        uri: format!("wss://{domain}"),
-        version: "1".into(),
-        chain_id: CITRATE_CHAIN_ID,
-        nonce,
-        issued_at_ms: now,
-        expiration_ms: now + 600_000,
-    };
+    let nonce = relay.issue_challenge(now).map_err(DaemonError::Relay)?;
+    let msg = relay::siwe_message(domain, w.address(), nonce, now);
     let sig = w.sign_siwe(&msg);
     relay
         .authenticate(&msg, &sig, now)
@@ -1049,7 +1518,7 @@ pub fn publish_kp(
     now: u64,
 ) -> Result<(), DaemonError> {
     let sig_pub = m.sig_pubkey();
-    let nonce = relay.issue_challenge(now);
+    let nonce = relay.issue_challenge(now).map_err(DaemonError::Relay)?;
     let pubn = KeyPackagePublication {
         wallet: w.address(),
         key_package: m

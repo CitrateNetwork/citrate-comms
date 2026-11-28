@@ -32,8 +32,11 @@ pub const CF_MEMBERSHIP: &str = "membership"; // group_id(32) -> GroupSnapshot
 pub const CF_META: &str = "meta"; // small key/value (owner, domain, …)
 pub const CF_INVITES: &str = "invites"; // token_hash(32) -> InviteRecord (INVITE-S2)
 pub const CF_REFERRALS: &str = "referrals"; // seq(8 BE) -> ReferralRecord (append-only, INVITE-S2)
+/// Per-recipient delivery mailbox (comms#4). A row is a REFERENCE into `CF_ENVELOPES`
+/// (`group_id`, `group_seq`, enqueue time), never a second copy of the ciphertext.
+pub const CF_MAILBOX: &str = "mailbox"; // wallet(20) ‖ arrival(8 BE) -> MailboxRef
 
-const CFS: [&str; 7] = [
+const CFS: [&str; 8] = [
     CF_ENVELOPES,
     CF_KEYPACKAGES,
     CF_AUDIT,
@@ -41,6 +44,7 @@ const CFS: [&str; 7] = [
     CF_META,
     CF_INVITES,
     CF_REFERRALS,
+    CF_MAILBOX,
 ];
 
 /// Decrypted `(key, value)` pairs returned by [`EncryptedStore::scan`].
@@ -64,8 +68,12 @@ impl EncryptedStore {
             .iter()
             .map(|n| ColumnFamilyDescriptor::new(*n, Options::default()))
             .collect::<Vec<_>>();
-        let db = DB::open_cf_descriptors(&opts, path, cfs).map_err(|e| StoreError::Db(e.to_string()))?;
-        Ok(Self { db, master: Zeroizing::new(master) })
+        let db =
+            DB::open_cf_descriptors(&opts, path, cfs).map_err(|e| StoreError::Db(e.to_string()))?;
+        Ok(Self {
+            db,
+            master: Zeroizing::new(master),
+        })
     }
 
     fn cipher(&self, cf: &str) -> Aes256GcmSiv {
@@ -88,21 +96,46 @@ impl EncryptedStore {
         getrandom::getrandom(&mut nonce).map_err(|_| StoreError::Rng)?;
         let ct = self
             .cipher(cf)
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: cf.as_bytes() })
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: cf.as_bytes(),
+                },
+            )
             .map_err(|_| StoreError::Crypto)?;
         let mut val = Vec::with_capacity(12 + ct.len());
         val.extend_from_slice(&nonce);
         val.extend_from_slice(&ct);
-        self.db.put_cf(handle, key, val).map_err(|e| StoreError::Db(e.to_string()))
+        self.db
+            .put_cf(handle, key, val)
+            .map_err(|e| StoreError::Db(e.to_string()))
     }
 
     /// Fetch + decrypt the value under `key` in `cf`.
     pub fn get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let handle = self.db.cf_handle(cf).ok_or(StoreError::NoCf)?;
-        match self.db.get_cf(handle, key).map_err(|e| StoreError::Db(e.to_string()))? {
+        match self
+            .db
+            .get_cf(handle, key)
+            .map_err(|e| StoreError::Db(e.to_string()))?
+        {
             None => Ok(None),
             Some(v) => Ok(Some(self.decrypt(cf, &v)?)),
         }
+    }
+
+    /// Delete every key in `keys` from `cf` in ONE atomic RocksDB write batch: either
+    /// all of them are gone afterwards or (on error) none are.
+    pub fn delete_many(&self, cf: &str, keys: &[Vec<u8>]) -> Result<(), StoreError> {
+        let handle = self.db.cf_handle(cf).ok_or(StoreError::NoCf)?;
+        let mut batch = rocksdb::WriteBatch::default();
+        for k in keys {
+            batch.delete_cf(handle, k);
+        }
+        self.db
+            .write(batch)
+            .map_err(|e| StoreError::Db(e.to_string()))
     }
 
     /// Scan a whole column family in key order, decrypting each value.
@@ -122,7 +155,13 @@ impl EncryptedStore {
         }
         let (nonce, ct) = raw.split_at(12);
         self.cipher(cf)
-            .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: cf.as_bytes() })
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ct,
+                    aad: cf.as_bytes(),
+                },
+            )
             .map_err(|_| StoreError::Crypto)
     }
 }
@@ -189,6 +228,30 @@ mod tests {
     }
 
     #[test]
+    fn delete_many_removes_every_key_and_stays_removed_after_reopen() {
+        let dir = tmp();
+        let key = [3u8; 32];
+        {
+            let s = EncryptedStore::open(&dir, key).unwrap();
+            for i in 0..4u64 {
+                s.put(CF_MAILBOX, &seq_key(&[1; 20], i), b"ref").unwrap();
+            }
+            s.delete_many(CF_MAILBOX, &[seq_key(&[1; 20], 0), seq_key(&[1; 20], 2)])
+                .unwrap();
+            let left: Vec<Vec<u8>> = s
+                .scan(CF_MAILBOX)
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(left, vec![seq_key(&[1; 20], 1), seq_key(&[1; 20], 3)]);
+        }
+        let s = EncryptedStore::open(&dir, key).unwrap();
+        assert_eq!(s.scan(CF_MAILBOX).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn on_disk_bytes_are_not_plaintext() {
         let path = tmp();
         let s = EncryptedStore::open(&path, [3u8; 32]).unwrap();
@@ -234,7 +297,11 @@ mod tests {
 
         let pt1 = b"PLAINTEXT-ONE-secret-deal-with-Acme--";
         let pt2 = b"PLAINTEXT-TWO-other-secret-message-XY";
-        assert_eq!(pt1.len(), pt2.len(), "equal length to expose the keystream-XOR identity");
+        assert_eq!(
+            pt1.len(),
+            pt2.len(),
+            "equal length to expose the keystream-XOR identity"
+        );
 
         let ct1 = cipher.encrypt(nonce, Payload { msg: pt1, aad }).unwrap();
         let ct2 = cipher.encrypt(nonce, Payload { msg: pt2, aad }).unwrap();
@@ -247,13 +314,22 @@ mod tests {
         let pt_xor: Vec<u8> = pt1.iter().zip(pt2).map(|(a, b)| a ^ b).collect();
 
         // The GCM catastrophe: ct1^ct2 == pt1^pt2 (keystream cancels). MUST NOT hold.
-        assert_ne!(ct_xor, pt_xor, "nonce reuse must not leak the plaintext XOR (GCM-SIV resists misuse)");
+        assert_ne!(
+            ct_xor, pt_xor,
+            "nonce reuse must not leak the plaintext XOR (GCM-SIV resists misuse)"
+        );
 
         // Distinct plaintexts under a reused nonce still produce distinct ciphertexts and
         // each decrypts correctly.
         assert_ne!(body1, body2);
-        assert_eq!(cipher.decrypt(nonce, Payload { msg: &ct1, aad }).unwrap(), pt1);
-        assert_eq!(cipher.decrypt(nonce, Payload { msg: &ct2, aad }).unwrap(), pt2);
+        assert_eq!(
+            cipher.decrypt(nonce, Payload { msg: &ct1, aad }).unwrap(),
+            pt1
+        );
+        assert_eq!(
+            cipher.decrypt(nonce, Payload { msg: &ct2, aad }).unwrap(),
+            pt2
+        );
     }
 
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

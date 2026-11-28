@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "citrate-comms domain library — MLS engine, SIWE→MLS identity binding, RBAC, CRM/PM domain, encrypted store, BLAKE3 audit chain."
 
 [features]
@@ -45,8 +46,8 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 openmls = { workspace = true, optional = true }
 openmls_rust_crypto = { workspace = true, optional = true }
 openmls_traits = { workspace = true, optional = true }
-openmls_basic_credential = { version = "0.5", optional = true }
-tls_codec = { version = "0.4", optional = true }
+openmls_basic_credential = { version = "0.6", optional = true }
+tls_codec = { version = "0.5", optional = true }
 
 # Persistence (feature `store`).
 rocksdb = { workspace = true, optional = true }

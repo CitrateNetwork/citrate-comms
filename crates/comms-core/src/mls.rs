@@ -32,12 +32,22 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 /// The live transport ciphersuite: X25519 KEM · AES-128-GCM · SHA-256 · Ed25519.
 /// Strongest standard MLS suite over the chain's X25519/Ed25519 curves — fully
-/// **classical**. There is NO post-quantum protection of message content today:
-/// no ML-KEM/Kyber is present in the build. A future ratified X25519+ML-KEM-768
+/// **classical**. There is NO post-quantum protection of message content today.
+/// Since openmls 0.9 (L9-WP23) PQ primitives (ml-kem, x-wing, ml-dsa) are linked
+/// through openmls_rust_crypto, but no PQ ciphersuite is selected or negotiated:
+/// the transport stays classical. A future ratified X25519+ML-KEM-768
 /// hybrid MLS suite is roadmap-only (the envelope reserves a `ciphersuite_id` so
 /// groups can migrate epoch-by-epoch when one exists). Do NOT describe the live
 /// transport as post-quantum.
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
+/// GC-2: the private-use (RFC 9420 §17.3, 0xF000..=0xFFFF) group-context extension that
+/// holds the group owner's 20-byte address.
+///
+/// That address is the owner's **comms identity** (the device-sealed comms key's address, the
+/// identity in its MLS credential), NOT the member's custody wallet. A wallet↔comms link is a
+/// separate attestation (GC-3).
+pub const OWNER_EXTENSION_TYPE: u16 = 0xF0C1;
 
 /// A member's MLS keys + credential + its own crypto provider (keystore).
 pub struct MlsMember {
@@ -189,6 +199,7 @@ impl MlsMember {
     /// TLS-serialized public KeyPackage to publish to the relay directory.
     pub fn fresh_key_package(&self) -> Result<Vec<u8>, MlsError> {
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
             .build(
                 CIPHERSUITE,
                 &self.provider,
@@ -220,6 +231,27 @@ impl MlsMember {
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(CIPHERSUITE)
             .use_ratchet_tree_extension(true)
+            .build();
+        let group = MlsGroup::new(
+            &self.provider,
+            &self.signer,
+            &config,
+            self.credential_with_key.clone(),
+        )
+        .map_err(|e| MlsError::Group(format!("create: {e:?}")))?;
+        Ok(GroupHandle { group })
+    }
+
+    /// GC-2: create a group whose authenticated group context names `owner` (the 20-byte
+    /// comms-identity address, not a custody wallet) in the [`OWNER_EXTENSION_TYPE`] extension. Every member reads the
+    /// owner from the group context, which the key schedule binds, so the role-grant
+    /// chain has an anchor no relay can change.
+    pub fn create_group_owned(&self, owner: [u8; 20]) -> Result<GroupHandle, MlsError> {
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(true)
+            .capabilities(capabilities())
+            .with_group_context_extensions(owner_extensions(owner)?)
             .build();
         let group = MlsGroup::new(
             &self.provider,
@@ -265,7 +297,8 @@ impl MlsMember {
         let join_config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .build();
-        // The exact openmls 0.8.1 external-commit builder sequence (see the crate KAT
+        // The openmls external-commit builder sequence (0.8.1, unchanged in 0.9.2: the
+        // same credential goes to build_group and leaf_node_parameters, as #2149 requires) (see the crate KAT
         // `group/tests_and_kats/tests/external_commit_builder.rs`): build_group →
         // load_psks → build → finalize. The ratchet tree comes from the GroupInfo
         // extensions, so `with_ratchet_tree` is not needed.
@@ -277,6 +310,13 @@ impl MlsMember {
                 self.credential_with_key.clone(),
             )
             .map_err(|e| MlsError::Group(format!("external commit build_group: {e:?}")))?
+            // GC-2: the joiner's leaf must support the owner extension in the group context.
+            .leaf_node_parameters(
+                LeafNodeParameters::builder()
+                    .with_credential_with_key(self.credential_with_key.clone())
+                    .with_capabilities(capabilities())
+                    .build(),
+            )
             .load_psks(self.provider.storage())
             .map_err(|e| MlsError::Group(format!("external commit load_psks: {e:?}")))?
             .build(
@@ -548,8 +588,19 @@ impl GroupHandle {
         commit_bytes: &[u8],
     ) -> Result<(), MlsError> {
         let processed = self.process(member, commit_bytes)?;
+        let committer = basic_credential_identity(processed.credential())?;
         match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                // GC-2: the owner in the group context changes only by a commit from the
+                // current owner. OpenMLS accepts a GroupContextExtensions commit from any
+                // member, so this is checked here, before the merge.
+                let before = self.owner();
+                let after = owner_in(staged.group_context().extensions());
+                if after != before && before.map(|o| o.to_vec()) != Some(committer) {
+                    return Err(MlsError::Group(
+                        "owner change not committed by the current owner".into(),
+                    ));
+                }
                 self.group
                     .merge_staged_commit(&member.provider, *staged)
                     .map_err(|e| MlsError::Group(format!("merge staged: {e:?}")))?;
@@ -560,6 +611,44 @@ impl GroupHandle {
                 content_kind(&other)
             ))),
         }
+    }
+
+    /// GC-2: the group owner's wallet from the group context, or `None` for a group
+    /// created without the owner extension (before 0.6.0).
+    pub fn owner(&self) -> Option<[u8; 20]> {
+        owner_in(self.group.extensions())
+    }
+
+    /// GC-2: hand the group to `new_owner`. Only the current owner may do this; the
+    /// change is a Commit with a GroupContextExtensions proposal, merged here. Returns
+    /// the TLS-serialized Commit for the other members.
+    pub fn transfer_owner(
+        &mut self,
+        member: &MlsMember,
+        new_owner: [u8; 20],
+    ) -> Result<Vec<u8>, MlsError> {
+        let current = self
+            .owner()
+            .ok_or_else(|| MlsError::Group("this group has no owner extension".into()))?;
+        if basic_credential_identity(&member.credential_with_key.credential)? != current {
+            return Err(MlsError::Group(
+                "only the current owner can transfer the group".into(),
+            ));
+        }
+        let (commit, _welcome, _gi) = self
+            .group
+            .update_group_context_extensions(
+                &member.provider,
+                owner_extensions(new_owner)?,
+                &member.signer,
+            )
+            .map_err(|e| MlsError::Group(format!("owner transfer: {e:?}")))?;
+        self.group
+            .merge_pending_commit(&member.provider)
+            .map_err(|e| MlsError::Group(format!("merge commit: {e:?}")))?;
+        commit
+            .tls_serialize_detached()
+            .map_err(|e| MlsError::Codec(format!("commit serialize: {e:?}")))
     }
 
     /// Encrypt an application message. Returns opaque ciphertext bytes.
@@ -606,6 +695,41 @@ impl GroupHandle {
             .process_message(&member.provider, protocol)
             .map_err(|e| MlsError::Group(format!("process_message: {e:?}")))
     }
+}
+
+/// GC-2: our leaf capabilities, advertising the owner extension type (RFC 9420 requires
+/// every member to support each group-context extension).
+fn capabilities() -> Capabilities {
+    Capabilities::new(
+        None,
+        None,
+        Some(&[ExtensionType::Unknown(OWNER_EXTENSION_TYPE)]),
+        None,
+        None,
+    )
+}
+
+/// The owner named by `ext`, if it carries a well-formed owner extension.
+fn owner_in(ext: &Extensions<GroupContext>) -> Option<[u8; 20]> {
+    ext.unknown(OWNER_EXTENSION_TYPE)
+        .and_then(|u| <[u8; 20]>::try_from(u.0.as_slice()).ok())
+}
+
+/// The group-context extensions that name `owner` (GC-2).
+///
+/// The group context also requires the owner extension type of every member
+/// (RequiredCapabilities), so a member whose client cannot read the owner cannot join, and
+/// OpenMLS accepts a later GroupContextExtensions commit that changes the owner.
+pub(crate) fn owner_extensions(owner: [u8; 20]) -> Result<Extensions<GroupContext>, MlsError> {
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[ExtensionType::Unknown(OWNER_EXTENSION_TYPE)],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(OWNER_EXTENSION_TYPE, UnknownExtension(owner.to_vec())),
+    ])
+    .map_err(|e| MlsError::Group(format!("owner extension: {e:?}")))
 }
 
 /// Client-side gate that a KeyPackage handed back by the (untrusted) relay
@@ -680,6 +804,14 @@ fn content_kind(c: &ProcessedMessageContent) -> &'static str {
         ProcessedMessageContent::ProposalMessage(_) => "Proposal",
         ProcessedMessageContent::ExternalJoinProposalMessage(_) => "ExternalJoinProposal",
         ProcessedMessageContent::StagedCommitMessage(_) => "StagedCommit",
+        // openmls 0.9 returns these where 0.8 returned an error (our own Commit
+        // echoed back while it is still pending; our own PrivateMessage echoed
+        // back, which cannot be decrypted and carries an unauthenticated sender:
+        // openmls decides "own" from the sender leaf index alone, which any member
+        // can set). Every caller rejects any kind it did not ask for, so both stay
+        // errors, as they were on 0.8; never turn them into a silent skip (L9-WP23).
+        ProcessedMessageContent::OwnPendingCommit => "OwnPendingCommit",
+        ProcessedMessageContent::OwnPrivateMessage => "OwnPrivateMessage",
     }
 }
 
@@ -883,7 +1015,11 @@ mod tests {
         let alice2 = MlsMember::restore(b"alice-identity", &alice_sig, &snapshot).expect("restore");
         let mut group2 = alice2.load_group(&mls_gid).expect("reload group");
         assert_eq!(group2.group_id(), mls_gid);
-        assert_eq!(group2.epoch(), 1, "reloaded group is at the pre-restart epoch");
+        assert_eq!(
+            group2.epoch(),
+            1,
+            "reloaded group is at the pre-restart epoch"
+        );
 
         // USABLE: the restored member can still commit a NEW member (Carol) — this needs
         // the live signer + epoch secrets — and Carol joins from the produced Welcome.
@@ -891,7 +1027,9 @@ mod tests {
         let carol_kp = carol.fresh_key_package().unwrap();
         let add = group2.add(&alice2, &carol_kp).expect("add after restore");
         assert_eq!(group2.epoch(), 2, "the post-restore add advanced the epoch");
-        let carol_group = carol.join(&add.welcome, &add.ratchet_tree).expect("carol joins");
+        let carol_group = carol
+            .join(&add.welcome, &add.ratchet_tree)
+            .expect("carol joins");
         assert_eq!(carol_group.group_id(), mls_gid);
     }
 
@@ -950,6 +1088,74 @@ mod tests {
         assert_eq!(back.sender_identity, b"bob-identity");
     }
 
+    // ── GC-2: the group owner lives in the authenticated group context ──
+
+    const ALICE: [u8; 20] = [0xa1; 20];
+    const BOB: [u8; 20] = [0xb0; 20];
+
+    /// Alice (owner) + Bob, both joined, at epoch 1.
+    fn owned_pair() -> (MlsMember, GroupHandle, MlsMember, GroupHandle) {
+        let alice = MlsMember::new(&ALICE).unwrap();
+        let bob = MlsMember::new(&BOB).unwrap();
+        let mut ag = alice.create_group_owned(ALICE).unwrap();
+        let add = ag.add(&alice, &bob.fresh_key_package().unwrap()).unwrap();
+        let bg = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
+        (alice, ag, bob, bg)
+    }
+
+    #[test]
+    fn the_owner_is_in_the_group_context_and_every_member_reads_it() {
+        let (_a, ag, _b, bg) = owned_pair();
+        assert_eq!(ag.owner(), Some(ALICE));
+        assert_eq!(
+            bg.owner(),
+            Some(ALICE),
+            "a joiner reads the owner from the Welcome"
+        );
+        // A group made the old way has no owner: role grants are not available there.
+        let legacy = MlsMember::new(b"legacy").unwrap().create_group().unwrap();
+        assert_eq!(legacy.owner(), None);
+    }
+
+    #[test]
+    fn the_owner_can_transfer_the_group_and_members_follow() {
+        let (alice, mut ag, bob, mut bg) = owned_pair();
+        let commit = ag.transfer_owner(&alice, BOB).expect("owner transfers");
+        assert_eq!(ag.owner(), Some(BOB));
+        bg.process_commit(&bob, &commit)
+            .expect("member accepts the owner's change");
+        assert_eq!(bg.owner(), Some(BOB));
+        assert_eq!(bg.epoch(), ag.epoch());
+    }
+
+    #[test]
+    fn an_owner_change_not_committed_by_the_current_owner_is_refused() {
+        // Bob is a member, not the owner. He builds a GroupContextExtensions commit naming
+        // himself, straight through OpenMLS (no daemon check in the way), as a hostile
+        // member would.
+        let (alice, mut ag, bob, mut bg) = owned_pair();
+        let forged = bg
+            .group
+            .update_group_context_extensions(
+                &bob.provider,
+                owner_extensions(BOB).unwrap(),
+                &bob.signer,
+            )
+            .expect("OpenMLS lets any member propose this")
+            .0
+            .tls_serialize_detached()
+            .unwrap();
+        let err = ag.process_commit(&alice, &forged).expect_err("refused");
+        assert!(err.to_string().contains("current owner"), "{err}");
+        assert_eq!(ag.owner(), Some(ALICE), "the owner is unchanged");
+        // And bob's own API refuses before building anything.
+        let mut bg2 = owned_pair().3;
+        assert!(
+            bg2.transfer_owner(&bob, BOB).is_err(),
+            "a non-owner cannot transfer"
+        );
+    }
+
     // ── INVITE-S2: external-commit self-admit (no owner action at join) ──
 
     #[test]
@@ -959,7 +1165,9 @@ mod tests {
         let alice = MlsMember::new(b"alice-identity").unwrap();
         let mut alice_group = alice.create_group().unwrap();
         assert_eq!(alice_group.epoch(), 0);
-        let group_info = alice_group.export_group_info(&alice).expect("export group info");
+        let group_info = alice_group
+            .export_group_info(&alice)
+            .expect("export group info");
 
         // Bob (a fresh identity that the owner never added) self-admits by external commit,
         // using ONLY the public GroupInfo. No Welcome, no owner participation.
@@ -968,7 +1176,11 @@ mod tests {
             .external_commit_join(&group_info)
             .expect("bob self-admits by external commit");
         assert_eq!(bob_group.group_id(), alice_group.group_id());
-        assert_eq!(bob_group.epoch(), 1, "external commit advanced the epoch to 1");
+        assert_eq!(
+            bob_group.epoch(),
+            1,
+            "external commit advanced the epoch to 1"
+        );
 
         // The existing member (Alice) merges Bob's published external commit — the only
         // step that touches the owner, and it is passive message processing, not an admit.
@@ -978,7 +1190,9 @@ mod tests {
         assert_eq!(alice_group.epoch(), 1, "alice advanced to the shared epoch");
 
         // Same group, same epoch → they exchange an ENCRYPTED message both ways.
-        let ct = alice_group.send(&alice, b"welcome, self-admitted bob").unwrap();
+        let ct = alice_group
+            .send(&alice, b"welcome, self-admitted bob")
+            .unwrap();
         let got = bob_group.receive(&bob, &ct).unwrap();
         assert_eq!(got.plaintext, b"welcome, self-admitted bob");
         assert_eq!(
@@ -1011,5 +1225,63 @@ mod tests {
             Ok(_) => panic!("a non-GroupInfo blob must not yield an external-commit join"),
             Err(other) => panic!("expected Group/Codec error, got {other:?}"),
         }
+    }
+
+    // ── L9-WP23: openmls 0.9 own-message variants stay errors ──
+    //
+    // openmls 0.9 returns OwnPrivateMessage / OwnPendingCommit where 0.8 errored.
+    // OwnPrivateMessage carries an unauthenticated sender claim, so receive() must
+    // never turn it into a ReceivedMessage, and process_commit() must not accept
+    // our own commit echoed back.
+
+    #[test]
+    fn own_application_message_echo_is_rejected_not_received() {
+        let alice = MlsMember::new(b"alice").unwrap();
+        let bob = MlsMember::new(b"bob").unwrap();
+        let mut alice_g = alice.create_group().unwrap();
+        let add = alice_g
+            .add(&alice, &bob.fresh_key_package().unwrap())
+            .unwrap();
+        let _bob_g = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
+        let ct = alice_g.send(&alice, b"to the relay and back").unwrap();
+        assert!(
+            alice_g.receive(&alice, &ct).is_err(),
+            "our own echoed message must not be accepted as received"
+        );
+        // The group is still usable afterwards.
+        let ct = alice_g.send(&alice, b"still sending").unwrap();
+        assert!(!ct.is_empty());
+    }
+
+    #[test]
+    fn own_commit_echo_is_rejected_by_process_commit() {
+        let alice = MlsMember::new(b"alice").unwrap();
+        let bob = MlsMember::new(b"bob").unwrap();
+        let carol = MlsMember::new(b"carol").unwrap();
+        let mut alice_g = alice.create_group().unwrap();
+        let add = alice_g
+            .add(&alice, &bob.fresh_key_package().unwrap())
+            .unwrap();
+        let mut bob_g = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
+        let add2 = alice_g
+            .add(&alice, &carol.fresh_key_package().unwrap())
+            .unwrap();
+        let epoch = alice_g.epoch();
+        assert!(
+            alice_g.process_commit(&alice, &add2.commit).is_err(),
+            "our own commit echoed back must not be processed again"
+        );
+        assert_eq!(
+            alice_g.epoch(),
+            epoch,
+            "a rejected echo must not move the epoch"
+        );
+        // Bob merges it normally and the two still agree.
+        bob_g.process_commit(&bob, &add2.commit).unwrap();
+        let ct = alice_g.send(&alice, b"after the echo").unwrap();
+        assert_eq!(
+            bob_g.receive(&bob, &ct).unwrap().plaintext,
+            b"after the echo"
+        );
     }
 }
