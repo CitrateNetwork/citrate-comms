@@ -39,6 +39,16 @@ ignore = [
     # Guard: scripts/ci/check_crypto_bigint_users.py (every tracked Cargo.lock; run by scripts/ci/audit.sh).
     # Owner approval: citrate-security#204.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint < 0.7.6 via elliptic-curve 0.13 only; EXPIRES 2027-01-31 (owner-approved, citrate-security#204)" },
+    # ── libcrux-kem 0.0.9, lockfile only (time-boxed), EXPIRES 2027-02-26 (lead-approved) ──
+    # In Cargo.lock only via hpke-rs-libcrux 0.7.0, an optional hpke-rs 0.7 backend this
+    # workspace does not enable or compile, so cargo deny (compiled graph) never reports
+    # these; the release `cargo audit` (whole lockfile) does. hpke-rs 0.7.0 pins
+    # hpke-rs-libcrux =0.7.0, which pins libcrux-kem =0.0.9; the fix (0.0.10) needs
+    # openmls 0.10 / openmls_rust_crypto 0.7 (rc only). Upgrade: #67.
+    # Guard: scripts/ci/check_libcrux_not_compiled.sh (run by scripts/ci/audit.sh and the
+    # release audit step) fails if either crate enters the compiled graph.
+    { id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9 lockfile-only (hpke-rs-libcrux not compiled); EXPIRES 2027-02-26 (#67)" },
+    { id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9 lockfile-only (hpke-rs-libcrux not compiled); EXPIRES 2027-02-26 (#67)" },
 ]
 
 [licenses]
