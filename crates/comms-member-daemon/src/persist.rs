@@ -47,7 +47,12 @@ const KDF_CONTEXT: &str = "citrate-comms daemon mls-state v1";
 const AEAD_AAD: &[u8] = b"citrate-comms daemon mls-state v1";
 
 /// On-disk format version (the plaintext record's own tag, distinct from the AAD).
-const STATE_VERSION: u32 = 1;
+/// 2 (L4-WP05): members carry `name`, `nick` and `nick_by`. Version 1 files are read by the
+/// explicit v1 reader in [`load_state`] (no names). The next format change chains from 2.
+const STATE_VERSION: u32 = 2;
+
+/// The version-1 format: the same record without member names.
+const STATE_VERSION_V1: u32 = 1;
 
 /// AES-256-GCM-SIV nonce length (96-bit).
 const NONCE_LEN: usize = 12;
@@ -77,6 +82,13 @@ pub struct PersistedMember {
     pub wallet: WalletAddress,
     pub sig_pubkey: Vec<u8>,
     pub role: Role,
+    /// L4-WP05 (state v2): the member's own name, a nickname and who set it. Absent in v1.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub nick_by: Option<WalletAddress>,
 }
 
 /// One group as persisted: the daemon's public [`GroupId`], the raw MLS group id
@@ -261,13 +273,27 @@ pub fn load_state(
         Err(e) => return Err(PersistError::Io(format!("read {}: {e}", path.display()))),
     };
     let plaintext = open(key, &blob)?;
-    let state: StateFile =
+    let mut state: StateFile =
         ciborium::from_reader(&plaintext[..]).map_err(|e| PersistError::Decode(e.to_string()))?;
-    if state.version != STATE_VERSION {
-        return Err(PersistError::Decode(format!(
-            "unsupported state version {} (expected {STATE_VERSION})",
-            state.version
-        )));
+    match state.version {
+        STATE_VERSION => {}
+        // The v1 reader: v1 has no member names, so a v1 file that carries any is not one.
+        STATE_VERSION_V1 => {
+            let named = state.groups.iter().flat_map(|g| &g.members).any(|m| {
+                m.name.is_some() || m.nick.is_some() || m.nick_by.is_some()
+            });
+            if named {
+                return Err(PersistError::Decode(
+                    "a version 1 state file carries member names".into(),
+                ));
+            }
+            state.version = STATE_VERSION;
+        }
+        v => {
+            return Err(PersistError::Decode(format!(
+                "unsupported state version {v} (expected {STATE_VERSION_V1} or {STATE_VERSION})"
+            )))
+        }
     }
     if state.identity != expected_identity {
         return Err(PersistError::IdentityMismatch);
@@ -299,6 +325,9 @@ mod tests {
                     wallet: WalletAddress([0xabu8; 20]),
                     sig_pubkey: vec![5, 6],
                     role: Role::Owner,
+                    name: None,
+                    nick: None,
+                    nick_by: None,
                 }],
             }],
         )

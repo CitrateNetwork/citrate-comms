@@ -54,6 +54,9 @@ pub enum DaemonError {
     BadUtf8,
     #[error("state persistence error: {0}")]
     Persist(String),
+    /// L4-WP05: a name or nickname refused by the name rules or the role rules.
+    #[error("name refused: {0}")]
+    Name(String),
 }
 
 /// A member of a group as the daemon tracks it: the wallet, the MLS signature pubkey (to map to a
@@ -64,6 +67,36 @@ struct MemberInfo {
     /// The member's OpenMLS signature public key (from their published key package).
     sig_pubkey: Vec<u8>,
     role: Role,
+    /// L4-WP05: the member's own name in this group (a self name it signed), if set.
+    name: Option<String>,
+    /// L4-WP05: a nickname the owner or an admin set, and who set it. Shown only while that
+    /// issuer may still set it (see [`MemberDaemon::roster_names`]).
+    nick: Option<String>,
+    nick_by: Option<WalletAddress>,
+}
+
+impl MemberInfo {
+    fn new(wallet: WalletAddress, sig_pubkey: Vec<u8>, role: Role) -> Self {
+        Self {
+            wallet,
+            sig_pubkey,
+            role,
+            name: None,
+            nick: None,
+            nick_by: None,
+        }
+    }
+}
+
+/// L4-WP05: one roster row with its names. `nick` and `nick_by` are present only while the
+/// issuer still holds a role that may set that nickname.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterName {
+    pub wallet: WalletAddress,
+    pub role: Role,
+    pub name: Option<String>,
+    pub nick: Option<String>,
+    pub nick_by: Option<WalletAddress>,
 }
 
 /// The welcome material a newly-added member needs to join (returned so a joiner — cross-process in
@@ -92,6 +125,9 @@ struct GroupState {
     epoch: u64,
     /// Members including the owner (recipients derive from this).
     members: Vec<MemberInfo>,
+    /// L4-WP05: the epoch this member last re-sent its names in (in memory only), so the
+    /// re-send for late joiners goes out at most once per epoch.
+    names_sent_epoch: Option<u64>,
 }
 
 impl GroupState {
@@ -270,6 +306,54 @@ fn check_grant(
     Ok(())
 }
 
+/// L4-WP05: check an incoming name assertion (decrypted from `sender`'s authenticated MLS
+/// message) against this member's roster. Returns why it is refused.
+fn check_name(
+    g: &GroupState,
+    gid: GroupId,
+    sender: WalletAddress,
+    a: &names::NameAssertion,
+) -> Result<(), String> {
+    if a.group != gid {
+        return Err("name for another group".into());
+    }
+    if a.issuer != sender {
+        return Err("name not sent by its issuer".into());
+    }
+    names::verify_name_assertion(a)?;
+    if !g.members.iter().any(|m| m.wallet == a.subject) {
+        return Err("name for someone who is not a member".into());
+    }
+    match a.kind {
+        names::NameKind::SelfName if a.subject != a.issuer => {
+            Err("a member names only themselves".into())
+        }
+        names::NameKind::SelfName => Ok(()),
+        names::NameKind::Nick => {
+            let (by, on) = (effective_role(g, a.issuer), effective_role(g, a.subject));
+            if names::can_nick(by, on) {
+                Ok(())
+            } else {
+                Err(format!("{by:?} may not set a nickname on {on:?}"))
+            }
+        }
+    }
+}
+
+/// L4-WP05: record a checked name assertion on its subject's roster row.
+fn apply_name(g: &mut GroupState, a: &names::NameAssertion) {
+    let Some(m) = g.members.iter_mut().find(|m| m.wallet == a.subject) else {
+        return;
+    };
+    match a.kind {
+        names::NameKind::SelfName => m.name = a.value.clone(),
+        names::NameKind::Nick => {
+            m.nick = a.value.clone();
+            m.nick_by = a.value.as_ref().map(|_| a.issuer);
+        }
+    }
+}
+
 /// Upper bound on [`MemberDaemon::inbox`]: oldest envelopes beyond it are dropped, so a group that is
 /// never polled cannot grow the daemon's memory without bound.
 const INBOX_CAP: usize = 4096;
@@ -439,8 +523,12 @@ impl MemberDaemon {
                         wallet: m.wallet,
                         sig_pubkey: m.sig_pubkey,
                         role: m.role,
+                        name: m.name,
+                        nick: m.nick,
+                        nick_by: m.nick_by,
                     })
                     .collect(),
+                names_sent_epoch: None,
             });
         }
         Ok((mls, groups, inbox, consumed))
@@ -472,6 +560,9 @@ impl MemberDaemon {
                         wallet: m.wallet,
                         sig_pubkey: m.sig_pubkey.clone(),
                         role: m.role,
+                        name: m.name.clone(),
+                        nick: m.nick.clone(),
+                        nick_by: m.nick_by,
                     })
                     .collect(),
             })
@@ -656,11 +747,12 @@ impl MemberDaemon {
             name,
             handle,
             epoch: 0,
-            members: vec![MemberInfo {
-                wallet: self.wallet.address(),
-                sig_pubkey: self.mls.sig_pubkey(),
-                role: Role::Owner,
-            }],
+            members: vec![MemberInfo::new(
+                self.wallet.address(),
+                self.mls.sig_pubkey(),
+                Role::Owner,
+            )],
+            names_sent_epoch: None,
         });
         self.persist_state()?;
         Ok(gid)
@@ -796,14 +888,13 @@ impl MemberDaemon {
             .unwrap_or_default();
         let members = member_addrs
             .into_iter()
-            .map(|w| MemberInfo {
-                wallet: w,
-                sig_pubkey: if w == me {
+            .map(|w| {
+                let sig = if w == me {
                     self.mls.sig_pubkey()
                 } else {
                     Vec::new()
-                },
-                role: Role::Member,
+                };
+                MemberInfo::new(w, sig, Role::Member)
             })
             .collect();
         self.groups.push(GroupState {
@@ -812,6 +903,7 @@ impl MemberDaemon {
             handle,
             epoch,
             members,
+            names_sent_epoch: None,
         });
         self.persist_state()?;
         Ok(())
@@ -981,23 +1073,16 @@ impl MemberDaemon {
         // learn others' MLS signature keys) + self.
         let mut member_infos: Vec<MemberInfo> = recipients
             .iter()
-            .map(|w| MemberInfo {
-                wallet: *w,
-                sig_pubkey: Vec::new(),
-                role: Role::Member,
-            })
+            .map(|w| MemberInfo::new(*w, Vec::new(), Role::Member))
             .collect();
-        member_infos.push(MemberInfo {
-            wallet: joiner,
-            sig_pubkey: self.mls.sig_pubkey(),
-            role: Role::Member,
-        });
+        member_infos.push(MemberInfo::new(joiner, self.mls.sig_pubkey(), Role::Member));
         self.groups.push(GroupState {
             id: gid,
             name: name.into(),
             handle,
             epoch: commit_epoch,
             members: member_infos,
+            names_sent_epoch: None,
         });
         self.persist_state()?;
         Ok(())
@@ -1042,11 +1127,7 @@ impl MemberDaemon {
                 .add(mls, &kp.key_package)
                 .map_err(|e| DaemonError::Mls(e.to_string()))?;
             g.epoch += 1;
-            g.members.push(MemberInfo {
-                wallet: member,
-                sig_pubkey: member_sig,
-                role: Role::Member,
-            });
+            g.members.push(MemberInfo::new(member, member_sig, Role::Member));
             (out.commit, out.welcome, out.ratchet_tree, g.epoch)
         };
         // Deliver the commit to existing members, then onboard the joiner (welcome + tree).
@@ -1070,6 +1151,10 @@ impl MemberDaemon {
             now,
         )?;
         self.persist_state()?;
+        // L4-WP05: the joiner learns the names already set (once per epoch).
+        if let Err(e) = self.maybe_resend_names(gid) {
+            eprintln!("member-daemon: re-sending names after the add failed: {e}");
+        }
         Ok(AddResult {
             member,
             welcome,
@@ -1141,6 +1226,7 @@ impl MemberDaemon {
         let mut failure = None;
         let mut window = self.consumed.get(&gid).cloned().unwrap_or_default();
         let mut window_changed = false;
+        let mut resend_due = false;
         {
             let mls = &self.mls;
             let g = self
@@ -1173,7 +1259,7 @@ impl MemberDaemon {
                             break;
                         }
                         g.epoch = g.handle.epoch();
-                        reconcile_roster(g);
+                        resend_due |= reconcile_roster(g);
                         let owner_after = g.handle.owner();
                         if owner_after != owner_before {
                             apply_owner_change(g, owner_before, owner_after);
@@ -1223,6 +1309,14 @@ impl MemberDaemon {
                             }
                             continue;
                         }
+                        // L4-WP05: a name is applied (or refused), never shown as chat.
+                        if let Some(parsed) = names::decode_name_message(&body) {
+                            match parsed.and_then(|a| check_name(g, gid, sender, &a).map(|()| a)) {
+                                Ok(a) => apply_name(g, &a),
+                                Err(why) => rejected.push(why),
+                            }
+                            continue;
+                        }
                         out.push(Msg {
                             group: gid,
                             sender,
@@ -1259,6 +1353,12 @@ impl MemberDaemon {
         // reflects what was already consumed. Skip the write if nothing changed.
         if changed {
             self.persist_state()?;
+        }
+        // L4-WP05: someone joined through a commit this poll merged; send them the names.
+        if resend_due {
+            if let Err(e) = self.maybe_resend_names(gid) {
+                eprintln!("member-daemon: re-sending names after a join failed: {e}");
+            }
         }
         match failure {
             Some(err) => Err(err),
@@ -1302,6 +1402,134 @@ impl MemberDaemon {
             .find(|g| g.id == gid)
             .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
         Ok(g.members.iter().map(|m| (m.wallet, m.role)).collect())
+    }
+
+    /// L4-WP05: the roster with names. A nickname is listed only while its issuer may still set
+    /// it (owner, or admin over a role below admin); otherwise it lapses at read time.
+    pub fn roster_names(&self, gid: GroupId) -> Result<Vec<RosterName>, DaemonError> {
+        let g = self
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        Ok(g.members
+            .iter()
+            .map(|m| {
+                let target = effective_role(g, m.wallet);
+                let holds = m
+                    .nick_by
+                    .is_some_and(|by| names::can_nick(effective_role(g, by), target));
+                RosterName {
+                    wallet: m.wallet,
+                    role: m.role,
+                    name: m.name.clone(),
+                    nick: if holds { m.nick.clone() } else { None },
+                    nick_by: if holds { m.nick_by } else { None },
+                }
+            })
+            .collect())
+    }
+
+    /// L4-WP05: set (or with `None` clear) this member's own name in `gid`. Signed with the comms
+    /// key, sent to the group, and applied here once it went out.
+    pub fn set_name(&mut self, gid: GroupId, name: Option<&str>) -> Result<(), DaemonError> {
+        let me = self.wallet.address();
+        if !self.groups.iter().any(|g| g.id == gid) {
+            return Err(DaemonError::NoGroup(hex::encode(gid.0)));
+        }
+        let a = names::sign_name_assertion(
+            &self.wallet,
+            gid,
+            me,
+            names::NameKind::SelfName,
+            name,
+            wall_ms(),
+        )
+        .map_err(DaemonError::Name)?;
+        self.send_name(gid, &a)
+    }
+
+    /// L4-WP05: set (or with `None` clear) `member`'s nickname in `gid`. The owner nicknames
+    /// anyone but itself; an admin nicknames roles below admin. Every receiver checks again.
+    pub fn set_nick(
+        &mut self,
+        gid: GroupId,
+        member: WalletAddress,
+        nick: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let me = self.wallet.address();
+        let g = self
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        if !g.members.iter().any(|m| m.wallet == member) {
+            return Err(DaemonError::NoMember(hex::encode(member.0)));
+        }
+        let (by, on) = (effective_role(g, me), effective_role(g, member));
+        if !names::can_nick(by, on) {
+            return Err(DaemonError::Name(format!(
+                "{by:?} may not set a nickname on {on:?}"
+            )));
+        }
+        let a = names::sign_name_assertion(
+            &self.wallet,
+            gid,
+            member,
+            names::NameKind::Nick,
+            nick,
+            wall_ms(),
+        )
+        .map_err(DaemonError::Name)?;
+        self.send_name(gid, &a)
+    }
+
+    /// Send a signed name assertion to the group, then apply it locally and persist.
+    fn send_name(&mut self, gid: GroupId, a: &names::NameAssertion) -> Result<(), DaemonError> {
+        self.send(gid, &names::encode_name_message(a))?;
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+            apply_name(g, a);
+        }
+        self.persist_state()
+    }
+
+    /// L4-WP05: after someone joins, re-send this member's own name and the nicknames it set
+    /// (and may still set), at most once per epoch. Returns how many messages went out.
+    pub(crate) fn maybe_resend_names(&mut self, gid: GroupId) -> Result<usize, DaemonError> {
+        let me = self.wallet.address();
+        let gi = self
+            .groups
+            .iter()
+            .position(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let g = &self.groups[gi];
+        let epoch = g.handle.epoch();
+        if g.names_sent_epoch == Some(epoch) {
+            return Ok(0);
+        }
+        let my_role = effective_role(g, me);
+        let now = wall_ms();
+        let mut out = Vec::new();
+        for m in &g.members {
+            if m.wallet == me {
+                if let Some(n) = &m.name {
+                    out.push((me, names::NameKind::SelfName, n.clone()));
+                }
+            }
+            if m.nick_by == Some(me) && names::can_nick(my_role, effective_role(g, m.wallet)) {
+                if let Some(n) = &m.nick {
+                    out.push((m.wallet, names::NameKind::Nick, n.clone()));
+                }
+            }
+        }
+        let sent = out.len();
+        for (subject, kind, value) in out {
+            let a = names::sign_name_assertion(&self.wallet, gid, subject, kind, Some(&value), now)
+                .map_err(DaemonError::Name)?;
+            self.send(gid, &names::encode_name_message(&a))?;
+        }
+        self.groups[gi].names_sent_epoch = Some(epoch);
+        Ok(sent)
     }
 
     /// Apply an owner/admin-signed role grant. The daemon VERIFIES ONLY — it never signs (Rule 3):
@@ -1541,7 +1769,9 @@ pub fn publish_kp(
 /// newly-present wallet, and backfill an MLS signature key we did not previously hold (so a
 /// later Remove can still map the wallet to its leaf). Attribution is from the MLS tree —
 /// never relay metadata (CM2-B-A002). Removals are handled on the offboard path, not here.
-fn reconcile_roster(g: &mut GroupState) {
+/// Returns whether anyone new joined (L4-WP05: names are then re-sent to them).
+fn reconcile_roster(g: &mut GroupState) -> bool {
+    let mut grew = false;
     for (identity, sig) in g.handle.authenticated_members() {
         let Some(wallet) = WalletAddress::from_identity(&identity) else {
             continue;
@@ -1552,13 +1782,13 @@ fn reconcile_roster(g: &mut GroupState) {
                     existing.sig_pubkey = sig;
                 }
             }
-            None => g.members.push(MemberInfo {
-                wallet,
-                sig_pubkey: sig,
-                role: Role::Member,
-            }),
+            None => {
+                g.members.push(MemberInfo::new(wallet, sig, Role::Member));
+                grew = true;
+            }
         }
     }
+    grew
 }
 
 fn submit_commit(
