@@ -160,6 +160,8 @@ jobs:
           set -o pipefail
           docker run --rm -v "$PWD":/work -w /work citrate-comms-builder:${{ steps.tag.outputs.tag }} \
             bash -c 'bash scripts/ci/accepted_advisories.sh --self-test &&
+                     bash scripts/ci/check_libcrux_not_compiled.sh --self-test &&
+                     bash scripts/ci/check_libcrux_not_compiled.sh &&
                      bash scripts/ci/accepted_advisories.sh --cargo-audit' \
             | tee release-staging/sbom/cargo-audit.txt
 

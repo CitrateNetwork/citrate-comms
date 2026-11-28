@@ -29,6 +29,10 @@ echo "== RUSTSEC-2026-0387 ignore guard (crypto-bigint < 0.7.6 only via elliptic
 python3 scripts/ci/check_crypto_bigint_users.py --self-test
 python3 scripts/ci/check_crypto_bigint_users.py
 
+echo "== RUSTSEC-2026-0330/0331 guard (libcrux-kem lockfile-only, never compiled; expires 2027-02-26) =="
+bash scripts/ci/check_libcrux_not_compiled.sh --self-test
+bash scripts/ci/check_libcrux_not_compiled.sh
+
 echo "== cargo deny check advisories (vulnerabilities deny; accepted = deny.toml ignore) =="
 cargo deny check advisories
 
