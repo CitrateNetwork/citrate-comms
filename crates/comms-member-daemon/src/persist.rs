@@ -279,9 +279,11 @@ pub fn load_state(
         STATE_VERSION => {}
         // The v1 reader: v1 has no member names, so a v1 file that carries any is not one.
         STATE_VERSION_V1 => {
-            let named = state.groups.iter().flat_map(|g| &g.members).any(|m| {
-                m.name.is_some() || m.nick.is_some() || m.nick_by.is_some()
-            });
+            let named = state
+                .groups
+                .iter()
+                .flat_map(|g| &g.members)
+                .any(|m| m.name.is_some() || m.nick.is_some() || m.nick_by.is_some());
             if named {
                 return Err(PersistError::Decode(
                     "a version 1 state file carries member names".into(),
@@ -463,8 +465,13 @@ mod tests {
         ciborium::into_writer(&v1, &mut pt).unwrap();
         ensure_state_dir(&dir).unwrap();
         fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
-        let back = load_state(&dir, &key, &id).unwrap().expect("a v1 file loads");
-        assert_eq!(back.version, STATE_VERSION, "migrated to the current version in memory");
+        let back = load_state(&dir, &key, &id)
+            .unwrap()
+            .expect("a v1 file loads");
+        assert_eq!(
+            back.version, STATE_VERSION,
+            "migrated to the current version in memory"
+        );
         assert_eq!(STATE_VERSION, 2);
         let m = &back.groups[0].members[0];
         assert_eq!(m.role, Role::Admin);
@@ -504,7 +511,10 @@ mod tests {
         ciborium::into_writer(&st, &mut pt).unwrap();
         let back: StateNoNames = ciborium::from_reader(&pt[..]).expect("names are ignored");
         assert_eq!(back.version, 2);
-        assert_eq!(back.groups[0].members[0].wallet, WalletAddress([0xabu8; 20]));
+        assert_eq!(
+            back.groups[0].members[0].wallet,
+            WalletAddress([0xabu8; 20])
+        );
         assert_eq!(back.groups[0].members[0].role, Role::Owner);
     }
 

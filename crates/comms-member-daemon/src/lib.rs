@@ -1127,7 +1127,8 @@ impl MemberDaemon {
                 .add(mls, &kp.key_package)
                 .map_err(|e| DaemonError::Mls(e.to_string()))?;
             g.epoch += 1;
-            g.members.push(MemberInfo::new(member, member_sig, Role::Member));
+            g.members
+                .push(MemberInfo::new(member, member_sig, Role::Member));
             (out.commit, out.welcome, out.ratchet_tree, g.epoch)
         };
         // Deliver the commit to existing members, then onboard the joiner (welcome + tree).

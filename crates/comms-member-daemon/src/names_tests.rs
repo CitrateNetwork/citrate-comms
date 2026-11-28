@@ -28,12 +28,16 @@ fn name_rules_clamp_length_and_control_chars() {
     assert!(normalize_name(&"a".repeat(41)).is_err());
     assert!(normalize_name(&"\u{e9}".repeat(40)).is_ok(), "40 two-byte chars still fit");
     // No control characters, so no control-message prefix can hide in a name.
-    for bad in ["A\u{1}cname1:{}", "A\u{0}B", "line\nbreak", "tab\there", "del\u{7f}", "c1\u{85}"] {
+    for bad in ["A\u{1}cname1:{}", "A\u{0}B", "line\nbreak", "tab\there", "del\u{7f}", "c1\u{85}x"] {
         assert!(normalize_name(bad).is_err(), "{bad:?} must be refused");
     }
     // No invisible or direction-changing characters (look-alike spoofing).
-    for bad in ["Ana\u{202e}", "A\u{200b}na", "\u{feff}Ana", "A\u{2066}na", "Ana\u{2028}"] {
+    for bad in ["Ana\u{202e}", "A\u{200b}na", "\u{feff}Ana", "A\u{2066}na", "An\u{2028}a"] {
         assert!(normalize_name(bad).is_err(), "{bad:?} must be refused");
+    }
+    // Whitespace-class separators at either end are trimmed like spaces, never kept.
+    for edge in ["Ana\u{2028}", "\u{85}Ana", "Ana\u{3000}"] {
+        assert_eq!(normalize_name(edge).expect("trimmed"), "Ana", "{edge:?}");
     }
     // Ordinary non-Latin names are fine.
     assert_eq!(normalize_name("\u{30de}\u{30e4}").expect("valid"), "\u{30de}\u{30e4}");
