@@ -61,24 +61,45 @@ fn core_blob(a: &NameCore<'_>) -> Result<Vec<u8>, String> {
     canonical::to_vec(a).map_err(|e| format!("name assertion does not encode: {e}"))
 }
 
-/// Characters a name may not hold beyond the control characters: invisible and
-/// direction-changing format characters, which make look-alike names.
+/// Characters a name may not hold beyond the control characters. This is a wire rule (every
+/// receiver checks it in [`verify_name_assertion`]), so it is the whole Unicode
+/// Default_Ignorable_Code_Point set (Unicode 16, including its reserved ranges, so a later
+/// assignment there is already refused) plus the visible-blank fillers and separators that are not
+/// in that set. Default-ignorables render as nothing: tag characters (U+E0000..U+E007F) spell
+/// hidden ASCII behind a normal-looking name, a channel toward the group agent; variation
+/// selectors and fillers make look-alike or blank names; direction marks reorder what is shown.
 fn is_hidden_format(c: char) -> bool {
     matches!(
         c,
+        // Default_Ignorable_Code_Point (DerivedCoreProperties.txt).
         '\u{00ad}'
+            | '\u{034f}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+            // Not default-ignorable but invisible inside a name: line and paragraph separators,
+            // and the braille blank, which shows as empty space.
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2800}'
     )
 }
 
 /// The name rules: NFC, surrounding whitespace removed, 1 to [`NAME_MAX_CHARS`] characters, no
 /// control characters (so no control-message prefix such as U+0001 can hide in a name) and no
-/// invisible or direction-changing characters. Returns the canonical form.
+/// default-ignorable, blank-filler or direction-changing characters (see `is_hidden_format`).
+/// Returns the canonical form.
 pub fn normalize_name(raw: &str) -> Result<String, String> {
     let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(raw);
     let name = nfc.trim();
