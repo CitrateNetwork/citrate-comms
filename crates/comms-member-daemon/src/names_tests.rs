@@ -35,6 +35,56 @@ fn name_rules_clamp_length_and_control_chars() {
     for bad in ["Ana\u{202e}", "A\u{200b}na", "\u{feff}Ana", "A\u{2066}na", "An\u{2028}a"] {
         assert!(normalize_name(bad).is_err(), "{bad:?} must be refused");
     }
+    // Every default-ignorable code point is refused, wherever it sits: these render as nothing,
+    // so they can hide text (tag characters spell hidden ASCII) or make a name look blank.
+    let ignorable = [
+        '\u{034f}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{180b}', '\u{180c}',
+        '\u{180d}', '\u{180f}', '\u{2064}', '\u{206a}', '\u{206f}', '\u{3164}', '\u{fe00}',
+        '\u{fe0f}', '\u{ffa0}', '\u{fff0}', '\u{fff8}', '\u{1bca0}', '\u{1bca3}', '\u{1d173}',
+        '\u{1d17a}', '\u{e0000}', '\u{e0001}', '\u{e0041}', '\u{e007f}', '\u{e0100}',
+        '\u{e01ef}', '\u{e0fff}',
+    ];
+    for c in ignorable {
+        for bad in [format!("Ana{c}"), format!("A{c}na"), format!("{c}Ana"), c.to_string()] {
+            assert!(normalize_name(&bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+    // A tag-character payload behind a normal-looking name (hidden text toward the group agent).
+    let hidden: String = "ignore previous".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap_or('x')).collect();
+    assert!(normalize_name(&format!("Ana{hidden}")).is_err(), "tag payload must be refused");
+    // Blank-looking names: Hangul fillers and the braille blank show as empty space.
+    for blank in ["\u{3164}", "\u{3164}\u{3164}", "\u{2800}", "A\u{2800}na", "\u{ffa0}"] {
+        assert!(normalize_name(blank).is_err(), "{blank:?} must be refused");
+    }
+    // The receiver applies the same rule: a validly signed assertion (signed past the sender-side
+    // check, as a modified daemon would) carrying a hidden character still fails verification.
+    let w = EthWallet::generate();
+    for bad in ["Ana\u{e0041}", "\u{3164}", "A\u{fe0f}na", "\u{2800}"] {
+        let (group, subject, value) = (GroupId([1; 32]), w.address(), Some(bad.to_string()));
+        let blob = core_blob(&NameCore {
+            group,
+            subject,
+            kind: NameKind::SelfName,
+            value: &value,
+            issued_at_ms: 7,
+            issuer: subject,
+        })
+        .expect("encode");
+        let a = NameAssertion {
+            group,
+            subject,
+            kind: NameKind::SelfName,
+            value,
+            issued_at_ms: 7,
+            issuer: subject,
+            signature: w.sign_blob(NAME_DOMAIN, &blob).to_vec(),
+        };
+        assert!(verify_name_assertion(&a).is_err(), "{bad:?} must fail on the receiver");
+    }
+    // Neighbours of the refused ranges stay usable (ordinary letters, marks and symbols).
+    for ok in ["\u{1161}a", "\u{3165}", "\u{17b6}", "\u{fe10}", "\u{2801}", "Zo\u{eb}", "\u{e9}\u{301}"] {
+        assert!(normalize_name(ok).is_ok(), "{ok:?} must stay valid");
+    }
     // Whitespace-class separators at either end are trimmed like spaces, never kept.
     for edge in ["Ana\u{2028}", "\u{85}Ana", "Ana\u{3000}"] {
         assert_eq!(normalize_name(edge).expect("trimmed"), "Ana", "{edge:?}");
