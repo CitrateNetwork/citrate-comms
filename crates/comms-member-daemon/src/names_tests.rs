@@ -35,6 +35,16 @@ fn name_rules_clamp_length_and_control_chars() {
     for bad in ["Ana\u{202e}", "A\u{200b}na", "\u{feff}Ana", "A\u{2066}na", "An\u{2028}a"] {
         assert!(normalize_name(bad).is_err(), "{bad:?} must be refused");
     }
+    // Whitespace-class separators at either end are trimmed like spaces, never kept.
+    for edge in ["Ana\u{2028}", "\u{85}Ana", "Ana\u{3000}"] {
+        assert_eq!(normalize_name(edge).expect("trimmed"), "Ana", "{edge:?}");
+    }
+    // Ordinary non-Latin names are fine.
+    assert_eq!(normalize_name("\u{30de}\u{30e4}").expect("valid"), "\u{30de}\u{30e4}");
+}
+
+#[test]
+fn name_rules_refuse_default_ignorables_and_blank_fillers() {
     // Every default-ignorable code point is refused, wherever it sits: these render as nothing,
     // so they can hide text (tag characters spell hidden ASCII) or make a name look blank.
     let ignorable = [
@@ -85,12 +95,6 @@ fn name_rules_clamp_length_and_control_chars() {
     for ok in ["\u{1161}a", "\u{3165}", "\u{17b6}", "\u{fe10}", "\u{2801}", "Zo\u{eb}", "\u{e9}\u{301}"] {
         assert!(normalize_name(ok).is_ok(), "{ok:?} must stay valid");
     }
-    // Whitespace-class separators at either end are trimmed like spaces, never kept.
-    for edge in ["Ana\u{2028}", "\u{85}Ana", "Ana\u{3000}"] {
-        assert_eq!(normalize_name(edge).expect("trimmed"), "Ana", "{edge:?}");
-    }
-    // Ordinary non-Latin names are fine.
-    assert_eq!(normalize_name("\u{30de}\u{30e4}").expect("valid"), "\u{30de}\u{30e4}");
 }
 
 #[test]
