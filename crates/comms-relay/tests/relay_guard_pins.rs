@@ -269,7 +269,7 @@ fn identical_commit_resubmission_is_idempotent() {
     let seq = relay.submit_as(alice.address(), commit.clone(), 4).unwrap();
     let log_len = relay.group_log(&gid).unwrap().len();
     let audit_len = relay.audit().len();
-    assert_eq!(relay.fetch(&bob.address()).len(), 1);
+    assert_eq!(relay.fetch(&bob.address()).unwrap().len(), 1);
 
     let again = relay.submit_as(alice.address(), commit, 5).unwrap();
     assert_eq!(
@@ -283,7 +283,7 @@ fn identical_commit_resubmission_is_idempotent() {
     );
     assert_eq!(relay.audit().len(), audit_len, "no second audit record");
     assert!(
-        relay.fetch(&bob.address()).is_empty(),
+        relay.fetch(&bob.address()).unwrap().is_empty(),
         "no duplicate delivery"
     );
 }
