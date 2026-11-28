@@ -1,0 +1,54 @@
+name: rust-test
+
+# Compile and run the Rust workspace tests on every PR and push to main.
+# Before this file the only `cargo test` was in release.yml (tag-triggered), so
+# tests merged to main were never compiled or run before a release.
+#
+# Same toolchain as rust-toolchain.toml and Dockerfile.builder. Every command is
+# --locked. Never add a continue-on-error here.
+
+on:
+  pull_request: {}
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-test-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-test:
+    name: cargo test (workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # clang/libclang: rocksdb bindgen (comms-core at-rest store).
+      # libfontconfig1-dev: the Slint desktop client (comms-client).
+      - name: Native build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev libfontconfig1-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.96.0"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      # Debug info off keeps target/ well inside the runner's disk (~18 GB with it).
+      # One named skip, tracked in #46: screen_goldens_across_sizes fails on Linux
+      # hosts (kit_1280x800 pixel diffs against goldens rendered elsewhere). It still
+      # runs everywhere else; remove the skip when #46 closes.
+      - name: cargo test --workspace
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --workspace --locked -- --skip screen_goldens_across_sizes
