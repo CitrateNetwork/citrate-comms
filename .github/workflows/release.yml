@@ -153,10 +153,14 @@ jobs:
           cp -r deploy/* release-staging/deploy/
           cp deploy/DEPLOY.md release-staging/
 
+      # The accepted list is deny.toml `[advisories] ignore`, the same list the PR gate
+      # (rust-deps-audit.yml) uses; the script fails on any expired time-boxed entry.
       - name: cargo-audit gate (blocking)
         run: |
           docker run --rm -v "$PWD":/work -w /work citrate-comms-builder:${{ steps.tag.outputs.tag }} \
-            cargo audit > release-staging/sbom/cargo-audit.txt
+            bash -c 'bash scripts/ci/accepted_advisories.sh --self-test &&
+                     bash scripts/ci/accepted_advisories.sh --cargo-audit' \
+            > release-staging/sbom/cargo-audit.txt
           cat release-staging/sbom/cargo-audit.txt
 
       - name: SBOM (CycloneDX)

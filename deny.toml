@@ -6,6 +6,10 @@
 #
 # `cargo audit` BLOCKS the release (no soft-fail); accepted advisories are explicit,
 # reviewed `[advisories] ignore` entries here — never a continue-on-error step.
+# This ignore list is the ONLY accepted list: cargo deny reads it on every PR, and the
+# release workflow's `cargo audit` reads it through scripts/ci/accepted_advisories.sh.
+# One entry per line. A time-boxed entry is a table whose reason carries
+# `EXPIRES YYYY-MM-DD`; after that date both gates fail until it is decided again.
 
 [advisories]
 version = 2
@@ -31,7 +35,8 @@ ignore = [
     # ^0.5; the fix is in the 0.14 curve line, held back upstream (revm-precompile,
     # openmls_rust_crypto and bip32 still require the 0.13 line).
     # Guard: scripts/ci/check_crypto_bigint_users.py (every tracked Cargo.lock; run by scripts/ci/audit.sh).
-    "RUSTSEC-2026-0387",
+    # Owner approval: citrate-security#204.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint < 0.7.6 via elliptic-curve 0.13 only; EXPIRES 2027-01-31 (owner-approved, citrate-security#204)" },
 ]
 
 [licenses]
