@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 pub mod client;
 pub mod grants;
 pub mod ipc;
+pub mod names;
 pub mod persist;
 pub mod relay;
 pub mod server;

@@ -381,6 +381,121 @@ mod tests {
     }
 
     #[test]
+    fn state_v1_file_loads_into_v2_with_no_names() {
+        // L4-WP05: a file written by a version-1 daemon (no name fields anywhere) loads under the
+        // explicit v1 reader, with no names, roles and groups intact.
+        #[derive(Serialize)]
+        struct MemberV1 {
+            wallet: WalletAddress,
+            sig_pubkey: Vec<u8>,
+            role: Role,
+        }
+        #[derive(Serialize)]
+        struct GroupV1 {
+            id: GroupId,
+            mls_group_id: Vec<u8>,
+            name: String,
+            epoch: u64,
+            members: Vec<MemberV1>,
+        }
+        #[derive(Serialize)]
+        struct StateV1 {
+            version: u32,
+            identity: Vec<u8>,
+            sig_pubkey: Vec<u8>,
+            mls_snapshot: Vec<u8>,
+            groups: Vec<GroupV1>,
+            inbox: Vec<comms_proto::Envelope>,
+            consumed: Vec<PersistedWindow>,
+        }
+        let dir = tmp_dir();
+        let key = derive_state_key(b"seed-material-v1");
+        let id = [0x33u8; 20];
+        let v1 = StateV1 {
+            version: 1,
+            identity: id.to_vec(),
+            sig_pubkey: vec![1, 2],
+            mls_snapshot: vec![3],
+            groups: vec![GroupV1 {
+                id: GroupId([7u8; 32]),
+                mls_group_id: vec![1],
+                name: "deals".into(),
+                epoch: 3,
+                members: vec![MemberV1 {
+                    wallet: WalletAddress([0xabu8; 20]),
+                    sig_pubkey: vec![5],
+                    role: Role::Admin,
+                }],
+            }],
+            inbox: Vec::new(),
+            consumed: Vec::new(),
+        };
+        let mut pt = Vec::new();
+        ciborium::into_writer(&v1, &mut pt).unwrap();
+        ensure_state_dir(&dir).unwrap();
+        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        let back = load_state(&dir, &key, &id).unwrap().expect("a v1 file loads");
+        assert_eq!(back.version, STATE_VERSION, "migrated to the current version in memory");
+        assert_eq!(STATE_VERSION, 2);
+        let m = &back.groups[0].members[0];
+        assert_eq!(m.role, Role::Admin);
+        assert_eq!((&m.name, &m.nick, &m.nick_by), (&None, &None, &None));
+        // Written back, it is a v2 file with the names it now carries.
+        let mut st = back;
+        st.groups[0].members[0].name = Some("Ana".into());
+        write_state(&dir, &key, &st).unwrap();
+        let again = load_state(&dir, &key, &id).unwrap().expect("v2 loads");
+        assert_eq!(again.groups[0].members[0].name.as_deref(), Some("Ana"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_v2_loaded_by_reader_that_ignores_names() {
+        // Rollback (L4-WP05 risks): a v2 reader that does not know the name fields still loads a
+        // v2 file with names in it; the fields are simply ignored.
+        #[derive(Deserialize)]
+        struct MemberNoNames {
+            wallet: WalletAddress,
+            role: Role,
+        }
+        #[derive(Deserialize)]
+        struct GroupNoNames {
+            members: Vec<MemberNoNames>,
+        }
+        #[derive(Deserialize)]
+        struct StateNoNames {
+            version: u32,
+            groups: Vec<GroupNoNames>,
+        }
+        let mut st = sample(&[0x44; 20]);
+        st.groups[0].members[0].name = Some("Ana".into());
+        st.groups[0].members[0].nick = Some("Gardener".into());
+        st.groups[0].members[0].nick_by = Some(WalletAddress([0x55; 20]));
+        let mut pt = Vec::new();
+        ciborium::into_writer(&st, &mut pt).unwrap();
+        let back: StateNoNames = ciborium::from_reader(&pt[..]).expect("names are ignored");
+        assert_eq!(back.version, 2);
+        assert_eq!(back.groups[0].members[0].wallet, WalletAddress([0xabu8; 20]));
+        assert_eq!(back.groups[0].members[0].role, Role::Owner);
+    }
+
+    #[test]
+    fn an_unknown_state_version_fails_closed() {
+        let dir = tmp_dir();
+        let key = derive_state_key(b"seed-material-v9");
+        let id = [0x66u8; 20];
+        let mut st = sample(&id);
+        st.version = 9;
+        let mut pt = Vec::new();
+        ciborium::into_writer(&st, &mut pt).unwrap();
+        ensure_state_dir(&dir).unwrap();
+        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        let err = load_state(&dir, &key, &id).expect_err("an unknown version is refused");
+        assert!(matches!(err, PersistError::Decode(_)), "got {err:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn absent_file_is_none() {
         let dir = tmp_dir();
         let key = derive_state_key(b"seed");

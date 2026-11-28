@@ -120,3 +120,77 @@ fn a_wrong_bearer_is_rejected_before_any_request() {
     assert!(line.contains("unauthorized"), "got {line}");
     assert!(!line.contains("ready"));
 }
+
+/// Send one JSON request line and read one response line.
+fn ask(reader: &mut BufReader<Stream>, req: &str) -> Response {
+    writeln!(reader.get_mut(), "{req}").unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str::<Response>(line.trim()).unwrap()
+}
+
+fn authed(tag: &str) -> BufReader<Stream> {
+    let (path, bearer) = spawn_server(tag);
+    let mut reader = connect_client(&path);
+    writeln!(reader.get_mut(), "{{\"type\":\"auth\",\"token\":\"{bearer}\"}}").unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("ready"), "auth: {line}");
+    reader
+}
+
+#[test]
+fn set_name_ipc_round_trip() {
+    let mut reader = authed("setname");
+    let gid = match ask(&mut reader, "{\"op\":\"createGroup\",\"name\":\"garden\"}") {
+        Response::GroupCreated { id } => id,
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let set = format!("{{\"op\":\"setName\",\"group\":\"{gid}\",\"name\":\"Maya\"}}");
+    assert_eq!(ask(&mut reader, &set), Response::Ok);
+    match ask(&mut reader, &format!("{{\"op\":\"roster\",\"group\":\"{gid}\"}}")) {
+        Response::Roster { members } => {
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].name.as_deref(), Some("Maya"));
+            assert_eq!(members[0].nick, None);
+            assert_eq!(members[0].nick_by, None);
+        }
+        other => panic!("expected Roster, got {other:?}"),
+    }
+    // The wire shape is camelCase (the core bridge reads nickBy).
+    writeln!(reader.get_mut(), "{{\"op\":\"roster\",\"group\":\"{gid}\"}}").unwrap();
+    let mut raw = String::new();
+    reader.read_line(&mut raw).unwrap();
+    assert!(raw.contains("\"nickBy\":null"), "{raw}");
+    assert!(raw.contains("\"name\":\"Maya\""), "{raw}");
+    // An empty name clears it.
+    let clear = format!("{{\"op\":\"setName\",\"group\":\"{gid}\",\"name\":\"\"}}");
+    assert_eq!(ask(&mut reader, &clear), Response::Ok);
+    match ask(&mut reader, &format!("{{\"op\":\"roster\",\"group\":\"{gid}\"}}")) {
+        Response::Roster { members } => assert_eq!(members[0].name, None),
+        other => panic!("expected Roster, got {other:?}"),
+    }
+}
+
+#[test]
+fn set_nick_ipc_reports_refusal() {
+    let mut reader = authed("setnick");
+    let gid = match ask(&mut reader, "{\"op\":\"createGroup\",\"name\":\"garden\"}") {
+        Response::GroupCreated { id } => id,
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let me = match ask(&mut reader, "{\"op\":\"whoami\"}") {
+        Response::Whoami { address } => address,
+        other => panic!("expected Whoami, got {other:?}"),
+    };
+    // The owner cannot nickname itself: an honest Error, never a panic.
+    let req = format!("{{\"op\":\"setNick\",\"group\":\"{gid}\",\"member\":\"{me}\",\"nick\":\"Boss\"}}");
+    match ask(&mut reader, &req) {
+        Response::Error { message } => assert!(message.contains("nickname"), "{message}"),
+        other => panic!("expected the refusal, got {other:?}"),
+    }
+    // Nor anyone who is not a member.
+    let stranger = format!("0x{}", "ab".repeat(20));
+    let req = format!("{{\"op\":\"setNick\",\"group\":\"{gid}\",\"member\":\"{stranger}\",\"nick\":\"X\"}}");
+    assert!(matches!(ask(&mut reader, &req), Response::Error { .. }));
+}

@@ -479,3 +479,83 @@ fn the_grant_role_ipc_reaches_the_daemon_and_reports_its_refusal() {
         other => panic!("expected the refusal, got {other:?}"),
     }
 }
+
+// ── L4-WP05: durable roster names ──
+
+#[test]
+fn names_survive_restart() {
+    let domain = "relay.test";
+    let tmp = tempfile::tempdir().expect("tmp dir");
+    let state_dir = tmp.path().join("state");
+    let wallet = EthWallet::generate();
+    let seed = wallet.secret_bytes();
+    let owner_addr = wallet.address();
+    let bob = EthWallet::generate();
+    let gid;
+    {
+        let mut owner =
+            MemberDaemon::new_persistent(wallet, domain, 1000, state_dir.clone(), &seed)
+                .expect("boot 1");
+        gid = owner.create_group("garden").expect("create");
+        onboard_member(&mut owner, domain, gid, &bob);
+        owner.set_name(gid, Some("Maya")).expect("name");
+        owner.set_nick(gid, bob.address(), Some("Gardener")).expect("nick");
+    }
+    let wallet2 = EthWallet::from_secret_key(&seed).expect("re-derive wallet");
+    let owner2 = MemberDaemon::new_persistent(wallet2, domain, 9000, state_dir, &seed)
+        .expect("boot 2 (restart)");
+    let rows = owner2.roster_names(gid).expect("roster");
+    let me = rows.iter().find(|r| r.wallet == owner_addr).expect("owner row");
+    assert_eq!(me.name.as_deref(), Some("Maya"));
+    let b = rows.iter().find(|r| r.wallet == bob.address()).expect("bob row");
+    assert_eq!(b.nick.as_deref(), Some("Gardener"));
+    assert_eq!(b.nick_by, Some(owner_addr));
+    assert_eq!(b.role, Role::Member);
+}
+
+/// Application envelopes waiting in `who`'s mailbox on the owner's in-process relay (drained).
+fn apps_for(owner: &mut MemberDaemon, who: WalletAddress) -> usize {
+    owner
+        .relay_mut()
+        .fetch(&who)
+        .iter()
+        .filter(|e| e.kind == EnvelopeKind::Application)
+        .count()
+}
+
+#[test]
+fn resend_rate_limited_once_per_epoch() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    let gid = owner.create_group("garden").expect("create");
+    owner.set_name(gid, Some("Maya")).expect("name");
+    // Adding bob is a new epoch: the owner re-sends its name once, after the Add commit.
+    let bob = EthWallet::generate();
+    onboard_member(&mut owner, domain, gid, &bob);
+    assert_eq!(apps_for(&mut owner, bob.address()), 1, "one name re-send reaches the joiner");
+    // A second trigger in the same epoch sends nothing.
+    assert_eq!(owner.maybe_resend_names(gid).expect("resend"), 0);
+    assert_eq!(apps_for(&mut owner, bob.address()), 0);
+    // The next Add is a new epoch, so the names go out once more.
+    let carol = EthWallet::generate();
+    onboard_member(&mut owner, domain, gid, &carol);
+    assert_eq!(apps_for(&mut owner, carol.address()), 1);
+    assert_eq!(owner.maybe_resend_names(gid).expect("resend"), 0);
+    // A member with nothing to say sends nothing at all.
+    let mut quiet = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("quiet up");
+    let qg = quiet.create_group("q").expect("create");
+    let dave = EthWallet::generate();
+    onboard_member(&mut quiet, domain, qg, &dave);
+    assert_eq!(apps_for(&mut quiet, dave.address()), 0);
+}
+
+#[test]
+fn set_name_refuses_a_name_that_breaks_the_rules() {
+    let mut d = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon");
+    let gid = d.create_group("garden").expect("create");
+    assert!(d.set_name(gid, Some(&"x".repeat(41))).is_err());
+    assert!(d.set_name(gid, Some("A\u{1}cname1:")).is_err());
+    let me = d.owner();
+    let row = d.roster_names(gid).expect("roster").into_iter().find(|r| r.wallet == me);
+    assert_eq!(row.and_then(|r| r.name), None, "nothing was applied");
+}
