@@ -40,13 +40,14 @@ old_kem_in_lock() {
 }
 
 if [ "${1:-}" = "--self-test" ]; then
-  # Negative control: the same query must see a crate that IS compiled, so an
-  # empty result above means "not compiled", not "the query is blind".
-  if [ -z "$(inverse_tree openmls)" ]; then
-    echo "self-test: cargo tree -i openmls printed nothing; the guard query is blind" >&2
+  # Negative control: the same query must see hpke-rs-rust-crypto, the sibling
+  # hpke-rs backend that IS compiled (via openmls_rust_crypto), so an empty result
+  # above means "not compiled", not "the query is blind".
+  if [ -z "$(inverse_tree hpke-rs-rust-crypto)" ]; then
+    echo "self-test: cargo tree -i hpke-rs-rust-crypto printed nothing; the guard query is blind" >&2
     exit 1
   fi
-  echo "check_libcrux_not_compiled self-test OK (query sees openmls)" >&2
+  echo "check_libcrux_not_compiled self-test OK (query sees hpke-rs-rust-crypto)" >&2
   exit 0
 fi
 

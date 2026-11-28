@@ -44,7 +44,7 @@ ignore = [
     # workspace does not enable or compile, so cargo deny (compiled graph) never reports
     # these; the release `cargo audit` (whole lockfile) does. hpke-rs 0.7.0 pins
     # hpke-rs-libcrux =0.7.0, which pins libcrux-kem =0.0.9; the fix (0.0.10) needs
-    # openmls 0.10 / hpke-rs 0.8, not yet stable. Upgrade: #67.
+    # openmls 0.10 / openmls_rust_crypto 0.7 (rc only). Upgrade: #67.
     # Guard: scripts/ci/check_libcrux_not_compiled.sh (run by scripts/ci/audit.sh and the
     # release audit step) fails if either crate enters the compiled graph.
     { id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9 lockfile-only (hpke-rs-libcrux not compiled); EXPIRES 2027-02-26 (#67)" },
