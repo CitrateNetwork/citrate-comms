@@ -109,6 +109,20 @@ pub enum Request {
     JoinPending,
     /// This daemon's member (wallet) address — the address a human adds to a group. Answers `Whoami`.
     Whoami,
+    /// L4-WP05: set this member's own name in a group (an empty name clears it). Signed with the
+    /// comms key and sent to the group; every member checks it before applying it.
+    SetName {
+        group: String,
+        name: String,
+    },
+    /// L4-WP05: set (or with `nick: null` clear) a member's nickname. Owner or admin only, per
+    /// the role rules; a refusal answers `Error`.
+    SetNick {
+        group: String,
+        member: String,
+        #[serde(default)]
+        nick: Option<String>,
+    },
 }
 
 /// One roster entry: the member address (hex) + role string.
@@ -117,6 +131,14 @@ pub enum Request {
 pub struct RosterEntry {
     pub address: String,
     pub role: String,
+    /// L4-WP05: the member's own name, a nickname and who set it (hex address). Null when unset;
+    /// older clients ignore them.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub nick_by: Option<String>,
 }
 
 /// One group in a listing.
@@ -314,13 +336,16 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                 Ok(g) => g,
                 Err(m) => return Response::Error { message: m },
             };
-            match daemon.roster(gid) {
+            match daemon.roster_names(gid) {
                 Ok(rows) => Response::Roster {
                     members: rows
                         .into_iter()
-                        .map(|(addr, role)| RosterEntry {
-                            address: hex::encode(addr.0),
-                            role: role_str(role).to_string(),
+                        .map(|r| RosterEntry {
+                            address: hex::encode(r.wallet.0),
+                            role: role_str(r.role).to_string(),
+                            name: r.name,
+                            nick: r.nick,
+                            nick_by: r.nick_by.map(|a| hex::encode(a.0)),
                         })
                         .collect(),
                 },
@@ -551,5 +576,39 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
         Request::Whoami => Response::Whoami {
             address: format!("0x{}", hex::encode(daemon.owner().0)),
         },
+        Request::SetName { group, name } => {
+            let gid = match parse_gid(&group) {
+                Ok(g) => g,
+                Err(m) => return Response::Error { message: m },
+            };
+            let name = Some(name.as_str()).filter(|n| !n.trim().is_empty());
+            match daemon.set_name(gid, name) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::SetNick {
+            group,
+            member,
+            nick,
+        } => {
+            let gid = match parse_gid(&group) {
+                Ok(g) => g,
+                Err(m) => return Response::Error { message: m },
+            };
+            let addr = match parse_addr(&member) {
+                Ok(a) => a,
+                Err(m) => return Response::Error { message: m },
+            };
+            let nick = nick.as_deref().filter(|n| !n.trim().is_empty());
+            match daemon.set_nick(gid, addr, nick) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
     }
 }

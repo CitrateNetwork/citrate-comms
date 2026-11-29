@@ -48,6 +48,9 @@ aes-gcm-siv = { workspace = true }
 getrandom = { workspace = true }
 # CBOR for the (encrypted) group-registry snapshot record.
 ciborium = { workspace = true }
+# L4-WP05: NFC for member names (pure Rust, ICU4X). Already in the lockfile at this version
+# through idna and slint; only the compiled-data feature, so no new crate enters the build.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 # A scripted fake relay for the link-retire test (a reply that arrives after its timeout).
