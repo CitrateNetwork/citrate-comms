@@ -24,6 +24,34 @@ const NAME_DOMAIN: &[u8] = b"citrate-comms/name-assertion/v1";
 /// The longest name, in characters after NFC.
 pub const NAME_MAX_CHARS: usize = 40;
 
+/// #69: how far past the receiver's clock an assertion's `issued_at_ms` may be. Beyond it the
+/// assertion is refused, so a forged far-future time cannot freeze a name.
+pub const NAME_MAX_FUTURE_MS: u64 = 10 * 60 * 1000;
+
+/// #69: when, and by whom, the name a roster row shows was issued. Names apply in this order
+/// (issue time, then issuer address for a tie), never in arrival order, so every receiver ends
+/// on the same value whatever order the assertions reach it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameStamp {
+    pub at: u64,
+    pub by: WalletAddress,
+}
+
+impl NameStamp {
+    pub fn of(a: &NameAssertion) -> Self {
+        Self {
+            at: a.issued_at_ms,
+            by: a.issuer,
+        }
+    }
+
+    /// True when `self` comes after `current` (none yet: always). Equal stamps are the same
+    /// assertion again (a re-send), which changes nothing.
+    pub fn supersedes(self, current: Option<NameStamp>) -> bool {
+        current.map_or(true, |c| (self.at, self.by) > (c.at, c.by))
+    }
+}
+
 /// What a name assertion sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NameKind {

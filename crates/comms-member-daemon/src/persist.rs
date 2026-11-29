@@ -89,6 +89,12 @@ pub struct PersistedMember {
     pub nick: Option<String>,
     #[serde(default)]
     pub nick_by: Option<WalletAddress>,
+    /// #69: the issue time and issuer of the applied self name and nickname. Additive (serde
+    /// default), so the state version is unchanged and a reader without them ignores them.
+    #[serde(default)]
+    pub name_stamp: Option<crate::names::NameStamp>,
+    #[serde(default)]
+    pub nick_stamp: Option<crate::names::NameStamp>,
 }
 
 /// One group as persisted: the daemon's public [`GroupId`], the raw MLS group id
@@ -279,11 +285,13 @@ pub fn load_state(
         STATE_VERSION => {}
         // The v1 reader: v1 has no member names, so a v1 file that carries any is not one.
         STATE_VERSION_V1 => {
-            let named = state
-                .groups
-                .iter()
-                .flat_map(|g| &g.members)
-                .any(|m| m.name.is_some() || m.nick.is_some() || m.nick_by.is_some());
+            let named = state.groups.iter().flat_map(|g| &g.members).any(|m| {
+                m.name.is_some()
+                    || m.nick.is_some()
+                    || m.nick_by.is_some()
+                    || m.name_stamp.is_some()
+                    || m.nick_stamp.is_some()
+            });
             if named {
                 return Err(PersistError::Decode(
                     "a version 1 state file carries member names".into(),
@@ -330,6 +338,8 @@ mod tests {
                     name: None,
                     nick: None,
                     nick_by: None,
+                    name_stamp: None,
+                    nick_stamp: None,
                 }],
             }],
         )
