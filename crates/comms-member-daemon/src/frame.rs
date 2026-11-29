@@ -27,6 +27,11 @@ pub const FRAME_PREFIX: &str = "\u{0}citrate:frame:v1:";
 /// understands [`FRAME_PREFIX`] advertises.
 pub const FRAME_CAPABILITY: u16 = 0xF0C1;
 
+/// The largest send time a receiver reports: 2^53 - 1, the largest integer a JSON number keeps
+/// exactly in the TypeScript client. A frame claiming a later time decodes, but its send time is
+/// reported as unknown rather than as a value the UI would round.
+pub const MAX_SENT_AT_MS: u64 = (1 << 53) - 1;
+
 /// An application message with its sender's send time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
@@ -60,10 +65,14 @@ pub fn decode_frame_message(body: &str) -> Option<Result<Frame, String>> {
 
 /// What a receiver shows for a decrypted body: the chat text and the sender's send time. An
 /// unframed body is returned as is with no send time. A body that has the prefix but does not
-/// decode is also returned as the text it is (shown, never dropped) with no send time.
+/// decode is also returned as the text it is (shown, never dropped) with no send time, and so is
+/// a send time above [`MAX_SENT_AT_MS`].
 pub fn unwrap_frame(body: String) -> (String, Option<u64>) {
     match decode_frame_message(&body) {
-        Some(Ok(f)) => (f.body, Some(f.sent_at_ms)),
+        Some(Ok(f)) => {
+            let sent_at = (f.sent_at_ms <= MAX_SENT_AT_MS).then_some(f.sent_at_ms);
+            (f.body, sent_at)
+        }
         Some(Err(_)) | None => (body, None),
     }
 }

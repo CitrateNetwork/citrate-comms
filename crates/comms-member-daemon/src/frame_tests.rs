@@ -1,6 +1,8 @@
 // L4-WP06: the send-time frame codec. Pure codec tests; the MLS path is in daemon_tests.rs.
 
-use crate::frame::{decode_frame_message, encode_frame_message, unwrap_frame, Frame, FRAME_PREFIX};
+use crate::frame::{
+    decode_frame_message, encode_frame_message, unwrap_frame, Frame, FRAME_PREFIX, MAX_SENT_AT_MS,
+};
 
 /// A small deterministic generator (xorshift64*) so the property sweep is reproducible
 /// without a new dev-dependency.
@@ -49,6 +51,9 @@ fn frame_round_trip() {
         let sent_at_ms = match i {
             0 => 0,
             1 => u64::MAX,
+            2 => MAX_SENT_AT_MS,
+            3 => MAX_SENT_AT_MS + 1,
+            _ if i % 2 == 0 => g.next() >> 11, // within the JSON-safe range
             _ => g.next(),
         };
         let f = Frame {
@@ -58,7 +63,8 @@ fn frame_round_trip() {
         let wire = encode_frame_message(&f).expect("encodes");
         assert!(wire.is_ascii());
         assert_eq!(decode_frame_message(&wire).expect("frame").expect("decodes"), f);
-        assert_eq!(unwrap_frame(wire), (f.body.clone(), Some(sent_at_ms)));
+        let shown = (sent_at_ms <= MAX_SENT_AT_MS).then_some(sent_at_ms);
+        assert_eq!(unwrap_frame(wire), (f.body.clone(), shown));
     }
 }
 
@@ -108,4 +114,22 @@ fn frame_capability_is_the_frozen_private_use_type() {
     // Frozen in lanes/L4_CONVERSATIONS.md section 3.1; the MLS leaf advertisement uses it.
     assert_eq!(crate::frame::FRAME_CAPABILITY, 0xF0C1);
     assert_eq!(FRAME_PREFIX, "\u{0}citrate:frame:v1:");
+}
+
+#[test]
+fn sent_at_beyond_the_json_safe_range_is_reported_null() {
+    // A sender's claim the TypeScript client cannot hold exactly is unknown, not rounded.
+    assert_eq!(MAX_SENT_AT_MS, 9_007_199_254_740_991);
+    for (t, shown) in [
+        (MAX_SENT_AT_MS, Some(MAX_SENT_AT_MS)),
+        (MAX_SENT_AT_MS + 1, None),
+        (u64::MAX, None),
+    ] {
+        let wire = encode_frame_message(&Frame {
+            sent_at_ms: t,
+            body: "late".into(),
+        })
+        .expect("encodes");
+        assert_eq!(unwrap_frame(wire), ("late".to_string(), shown));
+    }
 }
