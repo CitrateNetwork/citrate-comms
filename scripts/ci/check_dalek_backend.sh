@@ -69,7 +69,7 @@ REFUSED_WHAT=(
   "curve25519_dalek_backend = simd/avx512"
   "an AVX-512 target feature"
   "target-cpu=native"
-  "a nightly or beta toolchain"
+  "a nightly or beta toolchain or image"
   "rustup selecting a nightly or beta toolchain"
   "a rustc override (RUSTC, a rustc wrapper, [build] rustc)"
 )
@@ -80,8 +80,8 @@ REFUSED_RE=(
   "curve25519_dalek_backend[[:space:]]*=[[:space:]]*\\\\?${Q}?(simd|avx512|unstable_avx512)"
   "avx512(ifma|vl)"
   "target-cpu[[:space:]]*=[[:space:]]*\\\\?${Q}?native"
-  "\\+([0-9.]+-)?(nightly|beta)([^[:alnum:]_]|\$)|rust-toolchain@(nightly|beta)|toolchain[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|RUSTUP_TOOLCHAIN[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|channel[[:space:]]*=[[:space:]]*${Q}(nightly|beta)"
-  "rustup[[:space:]]+(default|override[[:space:]]+set|run|toolchain[[:space:]]+install|install)[[:space:]]+(nightly|beta)"
+  "\\+([0-9.]+-)?(nightly|beta)([^[:alnum:]_]|\$)|rust-toolchain@(nightly|beta)|toolchain[[:space:]]*[:=][[:space:]]*${Q}?([0-9.]+-)?(nightly|beta)|RUSTUP_TOOLCHAIN[[:space:]]*[:=][[:space:]]*${Q}?([0-9.]+-)?(nightly|beta)|channel[[:space:]]*=[[:space:]]*${Q}([0-9.]+-)?(nightly|beta)|[[:alnum:]_./-]*rust[[:alnum:]_./-]*:([0-9.]+-)?(nightly|beta)"
+  "rustup[[:space:]]+(default|override|run|toolchain|install|set)([[:space:]]|$)[^#]*(nightly|beta)"
   "(^|[^[:alnum:]_])(RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[[:space:]]*[:=]|^[[:space:]]*rustc(-wrapper|-workspace-wrapper)?[[:space:]]*="
 )
 
@@ -100,7 +100,7 @@ NORM_RE=(
   "(^| )--cfg nightly( |$)"
   "curve25519_dalek_backend (simd|avx512|unstable_avx512)"
   "target-cpu native"
-  "rustup (default|override set|run|toolchain install|install) (nightly|beta)"
+  "rustup (default|override set|run|toolchain install|install)( -[^ ]+( [^- ][^ ]*)?)* ([0-9.]+-)?(nightly|beta)"
 )
 
 # normalize <file> : the file as one line of space-separated tokens (see above).
@@ -318,6 +318,13 @@ self_test() {
     '.github/workflows/y.yml|env:\n  CARGO_BUILD_RUSTC_WRAPPER: /opt/w' \
     '.cargo/config.toml|[build]\nrustc = "/opt/nightly/bin/rustc"' \
     'scripts/p.sh|cargo +1.97.0-nightly build' \
+    '.github/workflows/y.yml|env:\n  RUSTUP_TOOLCHAIN: 1.97.0-nightly' \
+    'scripts/o.sh|rustup override set 1.97.0-nightly' \
+    'scripts/o.sh|rustup default 1.97.0-nightly' \
+    'scripts/o.sh|rustup override set --path . nightly' \
+    'scripts/o2.sh|rustup override set --path . \\\n  1.97.0-nightly' \
+    'Dockerfile.n|FROM rustlang/rust:nightly-slim' \
+    '.github/workflows/y.yml|jobs:\n  a:\n    container: rust:1.97.0-nightly' \
     '.env.build|RUSTC_BOOTSTRAP=1' \
     'crates/x/build.rs|fn main() {\n    println!(\n        "cargo:rustc-cfg={}",\n        "nightly"\n    );\n}'; do
     f="${case%%|*}"
