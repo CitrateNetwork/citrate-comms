@@ -156,7 +156,9 @@ build_files() {
   # files, every TOML (Cargo.toml, .cargo/config.toml, rust-toolchain.toml),
   # .cargo/config, legacy rust-toolchain, build.rs, shell scripts anywhere,
   # Makefiles and justfiles, env files, deploy/ and scripts/. Not scanned:
-  # this script, deny.toml (its comments name the refused settings) and docs.
+  # this script, check_dalek_build.py (its self-test builds the refused
+  # settings on purpose, in its own target dir), deny.toml (its comments name
+  # the refused settings) and docs.
   out="$(tracked "$1" \
     '.github/*' '*Dockerfile*' '*.dockerfile' '*docker-compose*' '*compose.y*ml' \
     '*.toml' '.cargo/config' '*/.cargo/config' 'rust-toolchain' '*/rust-toolchain' \
@@ -165,7 +167,7 @@ build_files() {
     'deploy/*' 'scripts/*')" || return 1
   # Blind-query control: the toolchain pin is always tracked.
   grep -q -x 'rust-toolchain.toml' <<<"$out" || return 1
-  grep -v -x -e "$SELF" -e 'deny.toml' <<<"$out" | grep -v -E '\.md$' || true
+  grep -v -x -e "$SELF" -e 'scripts/ci/check_dalek_build.py' -e 'deny.toml' <<<"$out" | grep -v -E '\.md$' || true
 }
 
 # check <root> : status 1 (reasons on stderr) when any rule fails.
