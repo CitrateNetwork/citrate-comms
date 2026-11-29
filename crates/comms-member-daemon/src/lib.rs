@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 pub mod client;
+pub mod frame;
 pub mod grants;
 pub mod ipc;
 pub mod names;
@@ -114,6 +115,11 @@ pub struct Msg {
     pub group: GroupId,
     pub sender: WalletAddress,
     pub body: String,
+    /// L4-WP06: the sender's send time from inside the MLS plaintext (a sender claim, ms since
+    /// the Unix epoch). `None` when the message was not framed or the frame did not decode.
+    pub sent_at_ms: Option<u64>,
+    /// L4-WP06: this daemon's wall clock when it decrypted the message (ms since the Unix epoch).
+    pub received_at_ms: u64,
 }
 
 /// Per-group MLS state the daemon owns.
@@ -1276,6 +1282,8 @@ impl MemberDaemon {
                             }
                         };
                         changed = true;
+                        // L4-WP06: the receive time is this daemon's clock at decrypt.
+                        let received_at_ms = wall_ms();
                         let body = match String::from_utf8(received.plaintext) {
                             Ok(b) => b,
                             Err(_) => {
@@ -1318,10 +1326,15 @@ impl MemberDaemon {
                             }
                             continue;
                         }
+                        // L4-WP06: unwrap a send-time frame only after the control branches,
+                        // so a framed body is always chat and never a grant or a name.
+                        let (body, sent_at_ms) = frame::unwrap_frame(body);
                         out.push(Msg {
                             group: gid,
                             sender,
                             body,
+                            sent_at_ms,
+                            received_at_ms,
                         });
                     }
                     // Welcome/Proposal are not consumed here.
@@ -1853,9 +1866,4 @@ fn onboard(
 #[cfg(test)]
 mod tests {
     include!("daemon_tests.rs");
-}
-
-#[cfg(test)]
-mod frame_tests {
-    include!("frame_tests.rs");
 }

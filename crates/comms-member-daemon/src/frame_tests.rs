@@ -85,7 +85,7 @@ fn malformed_frame_shown_as_text_not_dropped() {
     })
     .expect("encodes");
     let cases = [
-        format!("{FRAME_PREFIX}"),
+        FRAME_PREFIX.to_string(),
         format!("{FRAME_PREFIX}zz"),
         format!("{FRAME_PREFIX}0"),
         format!("{FRAME_PREFIX}{}", hex::encode(b"\xff\xff\xff")),
