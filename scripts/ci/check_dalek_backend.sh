@@ -21,7 +21,10 @@
 # 2. flags: no tracked build file (workflows, Dockerfiles, .cargo/config*,
 #    rust-toolchain*, Cargo.toml, build.rs, deploy/, scripts/) sets
 #    `curve25519_dalek_backend` to simd, avx512 or unstable_avx512, enables
-#    avx512ifma or avx512vl, or uses target-cpu=native;
+#    avx512ifma or avx512vl, uses target-cpu=native, sets RUSTC_BOOTSTRAP (any
+#    value), or forces cfg(nightly) (`--cfg nightly` in any RUSTFLAGS form,
+#    `rustc-cfg=nightly` from a build.rs): on a stable rustc those two together
+#    still compile the 4.1.3 AVX-512 code;
 # 3. lockfile: every curve25519-dalek in Cargo.lock is either >= 5.1.0 or on
 #    the 4.x line the acceptance covers (a 5.0.x copy must be bumped, not
 #    accepted), and at least one 4.x copy remains (otherwise the acceptance is
@@ -36,9 +39,34 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SELF="scripts/ci/check_dalek_backend.sh"
 
-# The forbidden flag shapes (extended regex).
-FLAG_RE='curve25519_dalek_backend[[:space:]]*=[[:space:]]*\\?"?(simd|avx512|unstable_avx512)|avx512ifma|avx512vl|target-cpu[[:space:]]*=?[[:space:]]*\\?"?native'
-NIGHTLY_RE='(\+|toolchain[[:space:]]*[:=][[:space:]]*"?|channel[[:space:]]*=[[:space:]]*"?|RUSTUP_TOOLCHAIN[[:space:]]*[:=][[:space:]]*"?)(nightly|beta)'
+# The refused build settings, one "label<TAB>extended regex" per line (the
+# same list as citrate-core scripts/check-dalek-avx512.py, REFUSED). Matched
+# case-insensitively, so AVX512IFMA, Rustc_Bootstrap etc. are refused too.
+# RUSTC_BOOTSTRAP and a forced nightly cfg are refused because on a stable
+# rustc `RUSTFLAGS="--cfg nightly"` plus RUSTC_BOOTSTRAP=1 builds 4.1.3 with
+# the AVX-512 code compiled in (shown by the citrate-core CI-health lane on
+# stable 1.98.1, 2026-11-29); RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS,
+# CARGO_BUILD_RUSTFLAGS, [build]/[target] rustflags and build.rs rustc-cfg all
+# carry the same text, so one scan covers every form.
+Q="[\"']"
+REFUSED_WHAT=(
+  "RUSTC_BOOTSTRAP"
+  "--cfg nightly"
+  "cfg(nightly) from build.rs"
+  "curve25519_dalek_backend = simd/avx512"
+  "an AVX-512 target feature"
+  "target-cpu=native"
+  "a nightly or beta toolchain"
+)
+REFUSED_RE=(
+  "RUSTC_BOOTSTRAP"
+  "--cfg([[:space:]]+|=|${Q}[[:space:]]*,[[:space:]]*${Q}|\\\\x1f)[[:space:]]*${Q}?nightly([^[:alnum:]_]|\$)"
+  "rustc-cfg=${Q}?nightly([^[:alnum:]_]|\$)"
+  "curve25519_dalek_backend[[:space:]]*=[[:space:]]*\\\\?${Q}?(simd|avx512|unstable_avx512)"
+  "avx512(ifma|vl)"
+  "target-cpu[[:space:]]*=[[:space:]]*\\\\?${Q}?native"
+  "\\+(nightly|beta)([^[:alnum:]_]|\$)|rust-toolchain@(nightly|beta)|toolchain[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|RUSTUP_TOOLCHAIN[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|channel[[:space:]]*=[[:space:]]*${Q}(nightly|beta)"
+)
 
 # tracked <root> <pathspec>... : tracked files. safe.directory is set for this
 # call only, so a checkout owned by another uid (the release step's container)
@@ -87,14 +115,13 @@ check() {
   done <<<"$workflows"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if lines="$(grep -n -E "$FLAG_RE" "$root/$f")"; then
-      echo "dalek guard: $f selects a curve25519-dalek vector/AVX-512 backend or target-cpu=native:" >&2
-      echo "$lines" >&2; bad=1
-    fi
-    if lines="$(grep -n -E "$NIGHTLY_RE" "$root/$f")"; then
-      echo "dalek guard: $f names a nightly or beta toolchain:" >&2
-      echo "$lines" >&2; bad=1
-    fi
+    local i
+    for i in "${!REFUSED_RE[@]}"; do
+      if lines="$(grep -n -i -E -- "${REFUSED_RE[$i]}" "$root/$f")"; then
+        echo "dalek guard: $f: ${REFUSED_WHAT[$i]} can compile the curve25519-dalek 4.x AVX-512 backend (RUSTSEC-2026-0620):" >&2
+        echo "$lines" >&2; bad=1
+      fi
+    done
   done <<<"$files"
   local four=0
   while IFS= read -r v; do
@@ -135,17 +162,34 @@ self_test() {
     'env:\n  RUSTFLAGS: -C target-feature=+avx512ifma,+avx512vl' \
     'run: cargo +nightly build' \
     'jobs:\n  n:\n    steps:\n      - with:\n          toolchain: nightly' \
-    'jobs:\n  n:\n    steps:\n      - with:\n          toolchain: "1.95.0"'; do
-    printf "$case\n" >"$d/.github/workflows/bad.yml"
+    'jobs:\n  n:\n    steps:\n      - with:\n          toolchain: "1.95.0"' \
+    'env:\n  RUSTC_BOOTSTRAP: 1' \
+    'run: RUSTC_BOOTSTRAP=1 cargo build' \
+    'env:\n  RUSTFLAGS: --cfg nightly' \
+    'env:\n  CARGO_BUILD_RUSTFLAGS: --cfg=nightly' \
+    'env:\n  CARGO_ENCODED_RUSTFLAGS: "--cfg\\x1fnightly"' \
+    'env:\n  RUSTFLAGS: -C target-feature=+AVX512IFMA' \
+    '- uses: dtolnay/rust-toolchain@nightly'; do
+    printf '%b\n' "$case" >"$d/.github/workflows/bad.yml"
     git -C "$d" add -A
     if check "$d" 2>/dev/null; then echo "self-test: accepted a bad workflow: $case"; rc=1; fi
     git -C "$d" rm -q --cached .github/workflows/bad.yml; rm "$d/.github/workflows/bad.yml"
   done
-  mkdir -p "$d/.cargo"
-  printf '[build]\nrustflags = ["-C", "target-cpu=native"]\n' >"$d/.cargo/config.toml"
-  git -C "$d" add -A
-  if check "$d" 2>/dev/null; then echo "self-test: accepted target-cpu=native in .cargo/config.toml"; rc=1; fi
-  git -C "$d" rm -q --cached .cargo/config.toml; rm "$d/.cargo/config.toml"
+  mkdir -p "$d/.cargo" "$d/crates/x" "$d/scripts" "$d/deploy"
+  for case in \
+    '.cargo/config.toml|[build]\nrustflags = ["-C", "target-cpu=native"]' \
+    '.cargo/config.toml|[target.x86_64-unknown-linux-gnu]\nrustflags = ["--cfg", "nightly"]' \
+    '.cargo/config.toml|[env]\nRUSTC_BOOTSTRAP = "1"' \
+    'crates/x/build.rs|fn main() { println!("cargo:rustc-cfg=nightly"); }' \
+    'scripts/build.sh|export RUSTFLAGS="--cfg nightly"' \
+    'deploy/Dockerfile.relay|ENV RUSTC_BOOTSTRAP=1' \
+    'Dockerfile.x|ENV RUSTFLAGS="-C target-cpu=native"'; do
+    f="${case%%|*}"
+    printf '%b\n' "${case#*|}" >"$d/$f"
+    git -C "$d" add -A
+    if check "$d" 2>/dev/null; then echo "self-test: accepted $case"; rc=1; fi
+    git -C "$d" rm -q --cached "$f"; rm "$d/$f"
+  done
   printf '[toolchain]\nchannel = "nightly-2026-11-01"\n' >"$d/rust-toolchain.toml"
   if check "$d" 2>/dev/null; then echo "self-test: accepted a nightly channel"; rc=1; fi
   printf '[toolchain]\nchannel = "1.96.0"\n' >"$d/rust-toolchain.toml"
