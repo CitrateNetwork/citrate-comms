@@ -33,6 +33,10 @@ echo "== RUSTSEC-2026-0330/0331 guard (libcrux-kem lockfile-only, never compiled
 bash scripts/ci/check_libcrux_not_compiled.sh --self-test
 bash scripts/ci/check_libcrux_not_compiled.sh
 
+echo "== RUSTSEC-2026-0620 guard (curve25519-dalek 4.x on pinned stable, no AVX-512 backend flags; expiry in deny.toml) =="
+bash scripts/ci/check_dalek_backend.sh --self-test
+bash scripts/ci/check_dalek_backend.sh
+
 echo "== cargo deny check advisories (vulnerabilities deny; accepted = deny.toml ignore) =="
 cargo deny check advisories
 
