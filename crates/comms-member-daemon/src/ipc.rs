@@ -155,6 +155,14 @@ pub struct GroupView {
 pub struct MsgView {
     pub sender: String,
     pub body: String,
+    /// L4-WP06: the sender's send time (ms since the Unix epoch) from inside the MLS plaintext,
+    /// a sender claim; `null` for an unframed message. Absent in an older daemon's answer.
+    #[serde(default)]
+    pub sent_at_ms: Option<u64>,
+    /// L4-WP06: this daemon's wall clock at decrypt (ms since the Unix epoch). Always set by this
+    /// daemon; absent in an older daemon's answer.
+    #[serde(default)]
+    pub received_at_ms: Option<u64>,
 }
 
 /// A response to the client. `type` tags the variant.
@@ -323,6 +331,8 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                         .map(|m| MsgView {
                             sender: hex::encode(m.sender.0),
                             body: m.body,
+                            sent_at_ms: m.sent_at_ms,
+                            received_at_ms: Some(m.received_at_ms),
                         })
                         .collect(),
                 },
