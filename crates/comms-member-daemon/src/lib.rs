@@ -1854,3 +1854,8 @@ fn onboard(
 mod tests {
     include!("daemon_tests.rs");
 }
+
+#[cfg(test)]
+mod frame_tests {
+    include!("frame_tests.rs");
+}

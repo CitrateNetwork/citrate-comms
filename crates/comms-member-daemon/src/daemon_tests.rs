@@ -559,3 +559,278 @@ fn set_name_refuses_a_name_that_breaks_the_rules() {
     let row = d.roster_names(gid).expect("roster").into_iter().find(|r| r.wallet == me);
     assert_eq!(row.and_then(|r| r.name), None, "nothing was applied");
 }
+
+// ── L4-WP06: real send times inside MLS ──
+
+/// Onboard `w` into `gid` and join it from the welcome, keeping its raw MLS member and group
+/// handle so the test can speak as that member (an older or newer client than this daemon).
+fn onboard_and_join(
+    owner: &mut MemberDaemon,
+    domain: &str,
+    gid: GroupId,
+    w: &EthWallet,
+) -> (MlsMember, GroupHandle) {
+    let m = MlsMember::new(&w.address().0).expect("member mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, w, domain, 2000).expect("member login");
+        publish_kp(relay, w, &m, domain, 2001).expect("member kp");
+    }
+    let add = owner.add_member(gid, w.address()).expect("add member");
+    let g = m.join(&add.welcome, &add.ratchet_tree).expect("member joins");
+    (m, g)
+}
+
+/// `w` encrypts `plaintext` under its own MLS group state and submits it to the owner.
+fn submit_from(
+    owner: &mut MemberDaemon,
+    gid: GroupId,
+    w: &EthWallet,
+    m: &MlsMember,
+    g: &mut GroupHandle,
+    plaintext: &[u8],
+) {
+    let ct = g.send(m, plaintext).expect("member encrypts");
+    let to = owner.owner();
+    owner
+        .relay_mut()
+        .submit_as(
+            w.address(),
+            Envelope {
+                group_id: gid,
+                epoch: EpochId(g.epoch()),
+                kind: EnvelopeKind::Application,
+                sender: w.address(),
+                recipients: vec![to],
+                ciphertext: ct,
+                group_seq: None,
+            },
+            3000,
+        )
+        .expect("member submits");
+}
+
+/// The application plaintexts waiting for `who`, decrypted with its own MLS state.
+fn decrypt_apps_for(
+    owner: &mut MemberDaemon,
+    who: WalletAddress,
+    m: &MlsMember,
+    g: &mut GroupHandle,
+) -> Vec<String> {
+    owner
+        .relay_mut()
+        .fetch(&who)
+        .into_iter()
+        .filter(|e| e.kind == EnvelopeKind::Application)
+        .map(|e| {
+            let r = g.receive(m, &e.ciphertext).expect("member decrypts");
+            String::from_utf8(r.plaintext).expect("utf-8")
+        })
+        .collect()
+}
+
+#[test]
+fn framed_message_reports_the_sender_time_through_mls() {
+    // Ben runs a framing client: his MLS plaintext is a Frame { sent_at_ms, body }. Ana's daemon
+    // decrypts it and reports the body, Ben's send time, and her own decrypt time.
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let (ben_m, mut ben_g) = onboard_and_join(&mut ana, domain, gid, &ben);
+    let sent_at = 1_764_340_265_000; // 2025-11-28T14:31:05Z
+    let wire = crate::frame::encode_frame_message(&crate::frame::Frame {
+        sent_at_ms: sent_at,
+        body: "hello".into(),
+    })
+    .expect("encodes");
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, wire.as_bytes());
+
+    let msgs = ana.poll_messages(gid).expect("ana polls");
+    assert_eq!(msgs.len(), 1, "got {msgs:?}");
+    assert_eq!(msgs[0].body, "hello");
+    assert_eq!(msgs[0].sender, ben.address(), "attributed from the MLS credential");
+    assert_eq!(msgs[0].sent_at_ms, Some(sent_at));
+}
+
+#[test]
+fn unframed_message_from_an_older_member_has_null_sent_at() {
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let (ben_m, mut ben_g) = onboard_and_join(&mut ana, domain, gid, &ben);
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, b"hello");
+
+    let msgs = ana.poll_messages(gid).expect("ana polls");
+    assert_eq!(msgs.len(), 1, "got {msgs:?}");
+    assert_eq!(msgs[0].body, "hello", "passed through exactly as today");
+    assert_eq!(msgs[0].sent_at_ms, None, "no sender time is invented");
+}
+
+#[test]
+fn malformed_frame_from_a_member_is_shown_as_text_not_dropped() {
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let (ben_m, mut ben_g) = onboard_and_join(&mut ana, domain, gid, &ben);
+    let raw = format!("{}zz", crate::frame::FRAME_PREFIX);
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, raw.as_bytes());
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, b"after");
+
+    let msgs = ana.poll_messages(gid).expect("ana polls");
+    let bodies: Vec<&str> = msgs.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec![raw.as_str(), "after"], "neither message is lost");
+    assert_eq!(msgs[0].sent_at_ms, None);
+}
+
+#[test]
+fn received_at_is_decrypt_time() {
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let (ben_m, mut ben_g) = onboard_and_join(&mut ana, domain, gid, &ben);
+    // Ben claims a send time far in the past; Ana's receive time is her own clock at decrypt.
+    let wire = crate::frame::encode_frame_message(&crate::frame::Frame {
+        sent_at_ms: 1_000,
+        body: "old claim".into(),
+    })
+    .expect("encodes");
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, wire.as_bytes());
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, b"unframed");
+    let submitted = wall_ms();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let before = wall_ms();
+    let msgs = ana.poll_messages(gid).expect("ana polls");
+    let after = wall_ms();
+    assert_eq!(msgs.len(), 2, "got {msgs:?}");
+    for m in &msgs {
+        assert!(
+            before <= m.received_at_ms && m.received_at_ms <= after,
+            "received_at {} is outside the decrypt window [{before}, {after}]",
+            m.received_at_ms
+        );
+        assert!(m.received_at_ms > submitted, "not the submit time");
+    }
+    assert_eq!(msgs[0].sent_at_ms, Some(1_000), "the sender's claim is reported as sent, not received");
+    assert_eq!(msgs[1].sent_at_ms, None);
+}
+
+#[test]
+fn relay_envelope_bytes_unchanged_in_shape() {
+    // The relay sees no time field it did not see before: the send time lives inside the MLS
+    // ciphertext. Exhaustive destructuring makes a new Envelope field a compile error here.
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let _ben_join = onboard_and_join(&mut ana, domain, gid, &ben);
+    ana.send(gid, "hello").expect("send");
+    let envs: Vec<Envelope> = ana
+        .relay_mut()
+        .fetch(&ben.address())
+        .into_iter()
+        .filter(|e| e.kind == EnvelopeKind::Application)
+        .collect();
+    assert_eq!(envs.len(), 1);
+    let Envelope {
+        group_id,
+        epoch: _,
+        kind,
+        sender,
+        recipients,
+        ciphertext,
+        group_seq: _,
+    } = envs[0].clone();
+    assert_eq!(group_id, gid);
+    assert_eq!(kind, EnvelopeKind::Application);
+    assert_eq!(sender, ana.owner());
+    assert_eq!(recipients, vec![ben.address()]);
+    let needle = crate::frame::FRAME_PREFIX.as_bytes();
+    assert!(
+        !ciphertext.windows(needle.len()).any(|w| w == needle),
+        "the frame never appears outside MLS"
+    );
+}
+
+#[test]
+fn grant_and_name_messages_are_not_framed() {
+    // Control bodies keep their prefixes on the wire, and chat goes out unframed while any leaf
+    // lacks the frame capability (today: every leaf, the mixed-version rule).
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let (ben_m, mut ben_g) = onboard_and_join(&mut ana, domain, gid, &ben);
+    ana.set_name(gid, Some("Ana")).expect("name");
+    ana.grant_role(gid, ben.address(), Role::Admin, None).expect("grant");
+    ana.send(gid, "hello").expect("send");
+
+    let got = decrypt_apps_for(&mut ana, ben.address(), &ben_m, &mut ben_g);
+    assert_eq!(got.len(), 3, "got {got:?}");
+    assert!(got[0].starts_with(crate::names::NAME_PREFIX), "{:?}", got[0]);
+    assert!(got[1].starts_with(crate::grants::GRANT_PREFIX), "{:?}", got[1]);
+    assert_eq!(got[2], "hello", "unframed, exactly as today");
+
+    // A control body wrapped in a frame is not a control message: it is never applied.
+    let a = crate::names::sign_name_assertion(
+        &ben,
+        gid,
+        ben.address(),
+        crate::names::NameKind::SelfName,
+        Some("Ben"),
+        5,
+    )
+    .expect("sign");
+    let inner = crate::names::encode_name_message(&a);
+    let wire = crate::frame::encode_frame_message(&crate::frame::Frame {
+        sent_at_ms: 5,
+        body: inner.clone(),
+    })
+    .expect("encodes");
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, wire.as_bytes());
+    let msgs = ana.poll_messages(gid).expect("poll");
+    assert_eq!(msgs.len(), 1, "shown, not applied: {msgs:?}");
+    assert_eq!(msgs[0].body, inner);
+    let row = ana
+        .roster_names(gid)
+        .expect("roster")
+        .into_iter()
+        .find(|r| r.wallet == ben.address());
+    assert_eq!(row.and_then(|r| r.name), None, "the framed name was not applied");
+}
+
+#[test]
+fn poll_ipc_reports_sent_and_received_time() {
+    let domain = "relay.test";
+    let mut ana = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("ana up");
+    let gid = ana.create_group("garden").expect("create");
+    let ben = EthWallet::generate();
+    let (ben_m, mut ben_g) = onboard_and_join(&mut ana, domain, gid, &ben);
+    let wire = crate::frame::encode_frame_message(&crate::frame::Frame {
+        sent_at_ms: 42,
+        body: "hi".into(),
+    })
+    .expect("encodes");
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, wire.as_bytes());
+    submit_from(&mut ana, gid, &ben, &ben_m, &mut ben_g, b"plain");
+    let req: crate::ipc::Request =
+        serde_json::from_value(serde_json::json!({ "op": "poll", "group": hex::encode(gid.0) }))
+            .expect("the IPC shape decodes");
+    let json = serde_json::to_value(crate::ipc::handle_request(&mut ana, req)).expect("json");
+    let msgs = json["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 2, "{json}");
+    assert_eq!(msgs[0]["body"], "hi");
+    assert_eq!(msgs[0]["sentAtMs"], 42);
+    assert!(msgs[0]["receivedAtMs"].as_u64().is_some_and(|t| t > 42));
+    assert_eq!(msgs[1]["body"], "plain");
+    assert!(msgs[1]["sentAtMs"].is_null(), "null, not absent or zero: {json}");
+    // A response from an older daemon (no time fields) still decodes on the client side.
+    let old: crate::ipc::MsgView =
+        serde_json::from_value(serde_json::json!({ "sender": "00", "body": "x" })).expect("old shape");
+    assert_eq!(old.sent_at_ms, None);
+    assert_eq!(old.received_at_ms, None);
+}
