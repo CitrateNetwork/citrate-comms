@@ -420,3 +420,133 @@ fn late_joiner_receives_names_after_add() {
     assert_eq!(r.nick.as_deref(), Some("Gardener"));
     assert_eq!(r.nick_by, Some(o));
 }
+
+// ── #69: names apply by their signed issue time, not by arrival order ──
+
+#[test]
+fn two_issuer_race_converges_on_the_newest_nickname() {
+    let (mut owner, mut bob, mut carol, gid, _) = trio();
+    let (o, b, c) = (owner.owner(), bob.owner(), carol.owner());
+    owner.grant_role(gid, b, Role::Admin, None).expect("bob admin");
+    settle(&mut [&mut bob, &mut carol], gid);
+    // Bob nicks carol first; the owner nicks her a moment later, before it has read bob's.
+    // So the owner sees bob's (older) nickname arrive after its own, and bob and carol see
+    // the owner's (newer) one arrive last: opposite orders.
+    bob.set_nick(gid, c, Some("Sprout")).expect("bob nicks carol");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    owner.set_nick(gid, c, Some("Gardener")).expect("owner nicks carol");
+    settle(&mut [&mut owner, &mut bob, &mut carol], gid);
+    for d in [&owner, &bob, &carol] {
+        let r = row(d, gid, c);
+        assert_eq!(r.nick.as_deref(), Some("Gardener"), "every receiver keeps the newest");
+        assert_eq!(r.nick_by, Some(o));
+    }
+}
+
+#[test]
+fn an_older_name_never_overrides_a_newer_one() {
+    let (mut owner, mut bob, mut carol, gid, _) = trio();
+    let b = bob.owner();
+    bob.set_name(gid, Some("Ravi")).expect("bob names himself");
+    settle(&mut [&mut owner, &mut carol], gid);
+    // A validly signed but older self name (and an older clear) arrive afterwards.
+    let old = wall_ms() - 60_000;
+    for value in [Some("Old Ravi"), None] {
+        let a = sign_name_assertion(&bob.wallet, gid, b, NameKind::SelfName, value, old)
+            .expect("signature");
+        bob.send(gid, &encode_name_message(&a)).expect("send");
+    }
+    settle(&mut [&mut owner, &mut carol], gid);
+    for d in [&owner, &carol] {
+        assert_eq!(row(d, gid, b).name.as_deref(), Some("Ravi"));
+    }
+}
+
+#[test]
+fn equal_issue_times_break_ties_by_issuer_address() {
+    let (mut owner, mut bob, mut carol, gid, _) = trio();
+    let (o, b, c) = (owner.owner(), bob.owner(), carol.owner());
+    owner.grant_role(gid, b, Role::Admin, None).expect("bob admin");
+    settle(&mut [&mut bob, &mut carol], gid);
+    let at = wall_ms();
+    let by_owner = sign_name_assertion(&owner.wallet, gid, c, NameKind::Nick, Some("Owl"), at)
+        .expect("owner signature");
+    let by_bob =
+        sign_name_assertion(&bob.wallet, gid, c, NameKind::Nick, Some("Bee"), at).expect("bob");
+    // Each issuer applies its own first and reads the other's after: opposite orders again.
+    owner.send_name(gid, &by_owner).expect("owner sends");
+    bob.send_name(gid, &by_bob).expect("bob sends");
+    settle(&mut [&mut owner, &mut bob, &mut carol], gid);
+    let (want, want_by) = if b > o { ("Bee", b) } else { ("Owl", o) };
+    for d in [&owner, &bob, &carol] {
+        let r = row(d, gid, c);
+        assert_eq!(r.nick.as_deref(), Some(want), "the higher issuer address wins a tie");
+        assert_eq!(r.nick_by, Some(want_by));
+    }
+}
+
+#[test]
+fn a_far_future_name_is_refused_and_does_not_freeze_the_name() {
+    let (mut owner, mut bob, mut carol, gid, _) = trio();
+    let b = bob.owner();
+    let future = wall_ms() + NAME_MAX_FUTURE_MS + 60_000;
+    let a = sign_name_assertion(&bob.wallet, gid, b, NameKind::SelfName, Some("Forever"), future)
+        .expect("signature");
+    bob.send(gid, &encode_name_message(&a)).expect("send");
+    settle(&mut [&mut owner, &mut carol], gid);
+    assert_eq!(row(&carol, gid, b).name, None);
+    assert!(
+        carol.grant_rejections().iter().any(|r| r.contains("in the future")),
+        "{:?}",
+        carol.grant_rejections()
+    );
+    // A normal name still applies afterwards.
+    bob.set_name(gid, Some("Ravi")).expect("bob names himself");
+    settle(&mut [&mut owner, &mut carol], gid);
+    assert_eq!(row(&carol, gid, b).name.as_deref(), Some("Ravi"));
+}
+
+#[test]
+fn a_member_s_own_new_name_supersedes_whatever_it_has_seen() {
+    let (mut owner, mut bob, mut carol, gid, _) = trio();
+    let b = bob.owner();
+    // An assertion a few minutes ahead (a fast clock elsewhere, inside the allowed skew) is applied.
+    let ahead = wall_ms() + NAME_MAX_FUTURE_MS / 2;
+    let a = sign_name_assertion(&bob.wallet, gid, b, NameKind::SelfName, Some("Ahead"), ahead)
+        .expect("signature");
+    bob.send_name(gid, &a).expect("send");
+    settle(&mut [&mut owner, &mut carol], gid);
+    assert_eq!(row(&carol, gid, b).name.as_deref(), Some("Ahead"));
+    // Bob's next set_name is stamped after it, so it applies everywhere (never silently lost).
+    bob.set_name(gid, Some("Ravi")).expect("rename");
+    settle(&mut [&mut owner, &mut carol], gid);
+    for d in [&owner, &bob, &carol] {
+        assert_eq!(row(d, gid, b).name.as_deref(), Some("Ravi"));
+    }
+}
+
+#[test]
+fn resend_carries_the_original_issue_time() {
+    let (mut owner, mut bob, mut carol, gid, url) = trio();
+    let b = bob.owner();
+    bob.set_name(gid, Some("Ravi")).expect("bob name");
+    settle(&mut [&mut owner, &mut carol], gid);
+    let stamp_of = |d: &MemberDaemon| {
+        d.groups
+            .iter()
+            .find(|g| g.id == gid)
+            .and_then(|g| g.members.iter().find(|m| m.wallet == b))
+            .and_then(|m| m.name_stamp)
+    };
+    let original = stamp_of(&carol).expect("carol holds bob's stamp");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let ben_w = EthWallet::generate();
+    let ben_a = ben_w.address();
+    let mut ben = ws_member(&url, ben_w);
+    owner.add_member(gid, ben_a).expect("add ben");
+    join_until(&mut ben, gid);
+    settle(&mut [&mut bob, &mut carol, &mut ben], gid);
+    settle(&mut [&mut ben], gid);
+    assert_eq!(row(&ben, gid, b).name.as_deref(), Some("Ravi"));
+    assert_eq!(stamp_of(&ben), Some(original), "a re-send is the same assertion, not a newer one");
+}
