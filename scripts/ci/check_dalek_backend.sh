@@ -25,12 +25,25 @@
 #    value), or forces cfg(nightly) (`--cfg nightly` in any RUSTFLAGS form,
 #    `rustc-cfg=nightly` from a build.rs): on a stable rustc those two together
 #    still compile the 4.1.3 AVX-512 code;
+#    The scan covers all of .github/, Dockerfiles and compose files, every
+#    TOML, .cargo/config, build.rs, shell scripts anywhere, Makefiles,
+#    justfiles, env files, deploy/ and scripts/, both line by line and after
+#    normalizing quotes, list syntax, line breaks and \x1f/\037/\u001f
+#    separators, so multi-line and encoded forms are caught; rustup
+#    default/override set/run/install of nightly or beta is refused; a tracked
+#    legacy `rust-toolchain` file fails (rustup prefers it); a scanned file
+#    that is not valid UTF-8 fails (it cannot be read as text);
 # 3. lockfile: every curve25519-dalek in Cargo.lock is either >= 5.1.0 or on
 #    the 4.x line the acceptance covers (a 5.0.x copy must be bumped, not
 #    accepted), and at least one 4.x copy remains (otherwise the acceptance is
 #    stale: remove the deny.toml entry, this check and its callers).
 #
-# Expiry is enforced by scripts/ci/accepted_advisories.sh from deny.toml.
+# Expiry is enforced by scripts/ci/accepted_advisories.sh from deny.toml (the
+# one place the date lives). A file scan cannot see org or repo Actions
+# variables or the runner's environment; the acceptance also relies on none of
+# them setting RUSTC_BOOTSTRAP, RUSTFLAGS, RUSTC or a toolchain (checked by
+# hand 2026-11-29: the repo defines no Actions variables), and the semantic
+# build check (check_dalek_build.py) covers whatever the CI env really does.
 # The same rules guard citrate-core (CI-health lane); keep them in step.
 #
 # Usage: check_dalek_backend.sh [--self-test]
@@ -57,6 +70,8 @@ REFUSED_WHAT=(
   "an AVX-512 target feature"
   "target-cpu=native"
   "a nightly or beta toolchain"
+  "rustup selecting a nightly or beta toolchain"
+  "a rustc override (RUSTC, a rustc wrapper, [build] rustc)"
 )
 REFUSED_RE=(
   "RUSTC_BOOTSTRAP"
@@ -65,8 +80,65 @@ REFUSED_RE=(
   "curve25519_dalek_backend[[:space:]]*=[[:space:]]*\\\\?${Q}?(simd|avx512|unstable_avx512)"
   "avx512(ifma|vl)"
   "target-cpu[[:space:]]*=[[:space:]]*\\\\?${Q}?native"
-  "\\+(nightly|beta)([^[:alnum:]_]|\$)|rust-toolchain@(nightly|beta)|toolchain[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|RUSTUP_TOOLCHAIN[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|channel[[:space:]]*=[[:space:]]*${Q}(nightly|beta)"
+  "\\+([0-9.]+-)?(nightly|beta)([^[:alnum:]_]|\$)|rust-toolchain@(nightly|beta)|toolchain[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|RUSTUP_TOOLCHAIN[[:space:]]*[:=][[:space:]]*${Q}?(nightly|beta)|channel[[:space:]]*=[[:space:]]*${Q}(nightly|beta)"
+  "rustup[[:space:]]+(default|override[[:space:]]+set|run|toolchain[[:space:]]+install|install)[[:space:]]+(nightly|beta)"
+  "(^|[^[:alnum:]_])(RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[[:space:]]*[:=]|^[[:space:]]*rustc(-wrapper|-workspace-wrapper)?[[:space:]]*="
 )
+
+# The same settings after normalize(): lower case, quotes, commas, brackets,
+# '=', backslashes, YAML list dashes, line breaks and the \x1f / \037 / \u001f
+# separators (escaped or raw) all become single spaces, so a flag split across
+# lines, a TOML or YAML list, a heredoc or an encoded RUSTFLAGS reads as one
+# "--cfg nightly". Plain ERE over the normalized text.
+NORM_WHAT=(
+  "--cfg nightly (any form)"
+  "curve25519_dalek_backend = simd/avx512 (any form)"
+  "target-cpu=native (any form)"
+  "rustup selecting a nightly or beta toolchain (any form)"
+)
+NORM_RE=(
+  "(^| )--cfg nightly( |$)"
+  "curve25519_dalek_backend (simd|avx512|unstable_avx512)"
+  "target-cpu native"
+  "rustup (default|override set|run|toolchain install|install) (nightly|beta)"
+)
+
+# normalize <file> : the file as one line of space-separated tokens (see above).
+normalize() {
+  LC_ALL=C tr 'A-Z' 'a-z' <"$1" \
+    | LC_ALL=C sed -e 's/\\\\x1f/ /g' -e 's/\\x1f/ /g' -e 's/\\037/ /g' -e 's/\\u001f/ /g' \
+    | LC_ALL=C tr '\n\r\t\037"'"'"',[]=\\' '          ' \
+    | LC_ALL=C sed -e 's/ - / /g' -e 's/ - / /g' -e 's/^- //' \
+    | LC_ALL=C tr -s ' '
+}
+
+# utf8_ok <file> : the file is valid UTF-8. A file this check cannot read as
+# text fails (it could hide a flag). The decoder is calibrated on a known-bad
+# sample first, so a tool that silently accepts invalid bytes is never used.
+UTF8_TOOL=""
+pick_utf8_tool() {
+  local bad
+  bad="$(mktemp)"; printf 'x\377\376y\n' >"$bad"
+  if command -v python3 >/dev/null 2>&1 \
+      && ! python3 -c 'import sys; open(sys.argv[1],"rb").read().decode("utf-8")' "$bad" 2>/dev/null; then
+    UTF8_TOOL=python3
+  elif command -v perl >/dev/null 2>&1 \
+      && ! perl -MEncode -e 'local $/; open my $f, "<:raw", $ARGV[0] or exit 2; my $d = <$f>; Encode::decode("UTF-8", $d, Encode::FB_CROAK); exit 0' "$bad" 2>/dev/null; then
+    UTF8_TOOL=perl
+  elif [ "$(LC_ALL=C.UTF-8 grep -c -a -x -v '.*' "$bad" 2>/dev/null)" = "1" ]; then
+    UTF8_TOOL=grep
+  fi
+  rm -f "$bad"
+  [ -n "$UTF8_TOOL" ]
+}
+utf8_ok() {
+  case "$UTF8_TOOL" in
+    python3) python3 -c 'import sys; open(sys.argv[1],"rb").read().decode("utf-8")' "$1" 2>/dev/null ;;
+    perl) perl -MEncode -e 'local $/; open my $f, "<:raw", $ARGV[0] or exit 2; my $d = <$f>; Encode::decode("UTF-8", $d, Encode::FB_CROAK); exit 0' "$1" 2>/dev/null ;;
+    grep) [ "$(LC_ALL=C.UTF-8 grep -c -a -x -v '.*' "$1")" = "0" ] ;;
+    *) return 1 ;;
+  esac
+}
 
 # tracked <root> <pathspec>... : tracked files. safe.directory is set for this
 # call only, so a checkout owned by another uid (the release step's container)
@@ -79,13 +151,21 @@ tracked() {
 # build_files <root> : tracked files that can carry a toolchain or rustc flags.
 build_files() {
   local out
+  # Every tracked file that can set a toolchain, an env var or rustc flags:
+  # all of .github/ (workflows, composite actions), Dockerfiles and compose
+  # files, every TOML (Cargo.toml, .cargo/config.toml, rust-toolchain.toml),
+  # .cargo/config, legacy rust-toolchain, build.rs, shell scripts anywhere,
+  # Makefiles and justfiles, env files, deploy/ and scripts/. Not scanned:
+  # this script, deny.toml (its comments name the refused settings) and docs.
   out="$(tracked "$1" \
-    '.github/workflows/*' '*Dockerfile*' '.cargo/config' '.cargo/config.toml' \
-    '*/.cargo/config' '*/.cargo/config.toml' 'rust-toolchain' 'rust-toolchain.toml' \
-    'Cargo.toml' '*/Cargo.toml' 'build.rs' '*/build.rs' 'deploy/*' 'scripts/*')" || return 1
+    '.github/*' '*Dockerfile*' '*.dockerfile' '*docker-compose*' '*compose.y*ml' \
+    '*.toml' '.cargo/config' '*/.cargo/config' 'rust-toolchain' '*/rust-toolchain' \
+    'build.rs' '*/build.rs' '*.sh' '*.bash' 'Makefile' '*/Makefile' '*.mk' \
+    'justfile' '*/justfile' 'Justfile' '*/Justfile' '.env*' '*/.env*' '*.env' \
+    'deploy/*' 'scripts/*')" || return 1
   # Blind-query control: the toolchain pin is always tracked.
   grep -q -x 'rust-toolchain.toml' <<<"$out" || return 1
-  grep -v -x "$SELF" <<<"$out" || true
+  grep -v -x -e "$SELF" -e 'deny.toml' <<<"$out" | grep -v -E '\.md$' || true
 }
 
 # check <root> : status 1 (reasons on stderr) when any rule fails.
@@ -94,6 +174,13 @@ check() {
   if ! files="$(build_files "$root")" || ! workflows="$(tracked "$root" '.github/workflows/*')"; then
     echo "dalek guard: cannot list tracked files in $root (git failed or the list is blind)" >&2
     return 1
+  fi
+  if ! pick_utf8_tool; then
+    echo "dalek guard: no UTF-8 decoder that rejects invalid bytes (python3, perl or GNU grep)" >&2
+    return 1
+  fi
+  if lines="$(grep -E '(^|/)rust-toolchain$' <<<"$files")"; then
+    echo "dalek guard: legacy rust-toolchain file(s) tracked (rustup prefers it over rust-toolchain.toml): $lines" >&2; bad=1
   fi
   pin="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml" 2>/dev/null | head -1)"
   if ! [[ "$pin" =~ ^1\.[0-9]+\.[0-9]+$ ]]; then
@@ -115,11 +202,32 @@ check() {
   done <<<"$workflows"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    local i
+    if ! utf8_ok "$root/$f"; then
+      echo "dalek guard: $f is not valid UTF-8 text, so it cannot be scanned (RUSTSEC-2026-0620)" >&2; bad=1
+      continue
+    fi
+    local i norm
     for i in "${!REFUSED_RE[@]}"; do
-      if lines="$(grep -n -i -E -- "${REFUSED_RE[$i]}" "$root/$f")"; then
+      if lines="$(grep -n -a -i -E -- "${REFUSED_RE[$i]}" "$root/$f")"; then
         echo "dalek guard: $f: ${REFUSED_WHAT[$i]} can compile the curve25519-dalek 4.x AVX-512 backend (RUSTSEC-2026-0620):" >&2
         echo "$lines" >&2; bad=1
+      fi
+    done
+    norm="$(normalize "$root/$f")"
+    # A build.rs can emit any cfg with a formatted string; none here has any
+    # reason to name nightly, so the bare word is refused in build scripts.
+    case "$f" in
+      build.rs | */build.rs)
+        if grep -q -a -E '(^|[^[:alnum:]_])nightly([^[:alnum:]_]|$)' <<<"$norm"; then
+          echo "dalek guard: $f: a build script names nightly (it could emit cfg(nightly)) (RUSTSEC-2026-0620)" >&2
+          bad=1
+        fi
+        ;;
+    esac
+    for i in "${!NORM_RE[@]}"; do
+      if grep -q -a -E -- "${NORM_RE[$i]}" <<<"$norm"; then
+        echo "dalek guard: $f: ${NORM_WHAT[$i]} can compile the curve25519-dalek 4.x AVX-512 backend (RUSTSEC-2026-0620)" >&2
+        bad=1
       fi
     done
   done <<<"$files"
@@ -129,7 +237,10 @@ check() {
     case "$v" in
       4.*) four=$((four + 1)) ;;
       *)
-        if [ "$(printf '%s\n5.1.0\n' "$v" | sort -V | head -1)" != "5.1.0" ]; then
+        # Outside 4.x only a plain release X.Y.Z >= 5.1.0 passes: sort -V
+        # ranks 5.1.0-rc.1 after 5.1.0, but semver puts it before the fix.
+        if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || [ "$(printf '%s\n5.1.0\n' "$v" | sort -V | head -1)" != "5.1.0" ]; then
           echo "dalek guard: curve25519-dalek $v in Cargo.lock is below 5.1.0 and not on the accepted 4.x line: bump it" >&2; bad=1
         fi
         ;;
@@ -183,18 +294,47 @@ self_test() {
     'crates/x/build.rs|fn main() { println!("cargo:rustc-cfg=nightly"); }' \
     'scripts/build.sh|export RUSTFLAGS="--cfg nightly"' \
     'deploy/Dockerfile.relay|ENV RUSTC_BOOTSTRAP=1' \
-    'Dockerfile.x|ENV RUSTFLAGS="-C target-cpu=native"'; do
+    'Dockerfile.x|ENV RUSTFLAGS="-C target-cpu=native"' \
+    'rust-toolchain|nightly' \
+    '.cargo/config.toml|[build]\nrustflags = [\n  "--cfg",\n  "nightly",\n]' \
+    '.github/workflows/y.yml|env:\n  RUSTFLAGS: >-\n    --cfg\n    nightly' \
+    '.github/workflows/y.yml|steps:\n  - run: |\n      cat > .cargo/config.toml <<EOF\n      [build]\n      rustflags = ["--cfg",\n        "nightly"]\n      EOF' \
+    'scripts/enc.sh|export CARGO_ENCODED_RUSTFLAGS="$(printf -- '"'"'--cfg\\037nightly'"'"')"' \
+    '.github/workflows/y.yml|env:\n  CARGO_ENCODED_RUSTFLAGS: "--cfg\\u001fnightly"' \
+    'scripts/r.sh|rustup default nightly' \
+    'scripts/r.sh|rustup override set beta' \
+    'scripts/r.sh|rustup run nightly cargo build' \
+    '.github/actions/setup/action.yml|runs:\n  steps:\n    - run: echo RUSTC_BOOTSTRAP=1 >> $GITHUB_ENV' \
+    'Makefile|build:\n\tRUSTFLAGS="-C target-cpu=native" cargo build' \
+    'justfile|build:\n    RUSTC_BOOTSTRAP=1 cargo build' \
+    'tools/build.sh|RUSTFLAGS="--cfg nightly" cargo build' \
+    '.github/cfg.json|{"RUSTFLAGS": "--cfg curve25519_dalek_backend=\\\\\\"simd\\\\\\""}' \
+    'scripts/cpu.sh|RUSTFLAGS=-Ctarget-cpu=\\\n  native cargo build' \
+    'scripts/r2.sh|rustup default \\\n  nightly' \
+    'scripts/rc.sh|RUSTC=/opt/nightly/bin/rustc cargo build' \
+    '.github/workflows/y.yml|env:\n  RUSTC: /opt/nightly/bin/rustc' \
+    '.github/workflows/y.yml|env:\n  CARGO_BUILD_RUSTC_WRAPPER: /opt/w' \
+    '.cargo/config.toml|[build]\nrustc = "/opt/nightly/bin/rustc"' \
+    'scripts/p.sh|cargo +1.97.0-nightly build' \
+    '.env.build|RUSTC_BOOTSTRAP=1' \
+    'crates/x/build.rs|fn main() {\n    println!(\n        "cargo:rustc-cfg={}",\n        "nightly"\n    );\n}'; do
     f="${case%%|*}"
+    mkdir -p "$(dirname "$d/$f")"
     printf '%b\n' "${case#*|}" >"$d/$f"
     git -C "$d" add -A
     if check "$d" 2>/dev/null; then echo "self-test: accepted $case"; rc=1; fi
     git -C "$d" rm -q --cached "$f"; rm "$d/$f"
   done
+  mkdir -p "$d/scripts"; printf 'x=1 \377\376\n' >"$d/scripts/bin.sh"; git -C "$d" add -A
+  if check "$d" 2>/dev/null; then echo "self-test: accepted a non-UTF-8 build file"; rc=1; fi
+  git -C "$d" rm -q --cached scripts/bin.sh; rm "$d/scripts/bin.sh"
   printf '[toolchain]\nchannel = "nightly-2026-11-01"\n' >"$d/rust-toolchain.toml"
   if check "$d" 2>/dev/null; then echo "self-test: accepted a nightly channel"; rc=1; fi
   printf '[toolchain]\nchannel = "1.96.0"\n' >"$d/rust-toolchain.toml"
   printf '[[package]]\nname = "curve25519-dalek"\nversion = "4.1.3"\n\n[[package]]\nname = "curve25519-dalek"\nversion = "5.0.0"\n' >"$d/Cargo.lock"
   if check "$d" 2>/dev/null; then echo "self-test: accepted curve25519-dalek 5.0.0"; rc=1; fi
+  printf '[[package]]\nname = "curve25519-dalek"\nversion = "4.1.3"\n\n[[package]]\nname = "curve25519-dalek"\nversion = "5.1.0-rc.1"\n' >"$d/Cargo.lock"
+  if check "$d" 2>/dev/null; then echo "self-test: accepted curve25519-dalek 5.1.0-rc.1"; rc=1; fi
   printf '[[package]]\nname = "curve25519-dalek"\nversion = "5.1.0"\n' >"$d/Cargo.lock"
   if check "$d" 2>/dev/null; then echo "self-test: a stale acceptance (no 4.x left) passed"; rc=1; fi
   printf '[[package]]\nname = "curve25519-dalek"\nversion = "4.1.3"\n' >"$d/Cargo.lock"

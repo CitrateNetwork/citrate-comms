@@ -51,3 +51,12 @@ jobs:
 
       - name: Advisory gate
         run: bash scripts/ci/audit.sh
+
+      # RUSTSEC-2026-0620, semantic half: compile curve25519-dalek 4.x with this
+      # repo's real toolchain, .cargo config and job env, and fail if its build
+      # script set cfg(nightly) or the rlib carries AVX-512 IFMA code. The
+      # self-test proves the scan sees a bootstrapped, nightly-cfg build (see the script).
+      - name: RUSTSEC-2026-0620 build check (curve25519-dalek 4.x has no AVX-512 code)
+        run: |
+          python3 scripts/ci/check_dalek_build.py --self-test
+          python3 scripts/ci/check_dalek_build.py
