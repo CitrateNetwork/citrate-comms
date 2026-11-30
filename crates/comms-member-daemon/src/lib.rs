@@ -776,7 +776,6 @@ impl MemberDaemon {
         self.grant_log.clone()
     }
 
-    /// The owner's wallet address.
     /// L9-WP09: whether new groups are created on the PQ suite.
     pub fn pq_mls(&self) -> bool {
         self.pq_mls
@@ -806,6 +805,7 @@ impl MemberDaemon {
             .map(|g| g.handle.ciphersuite())
     }
 
+    /// The owner's wallet address.
     pub fn owner(&self) -> WalletAddress {
         self.wallet.address()
     }
