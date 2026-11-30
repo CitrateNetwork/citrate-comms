@@ -109,6 +109,20 @@ pub enum Request {
     JoinPending,
     /// This daemon's member (wallet) address — the address a human adds to a group. Answers `Whoami`.
     Whoami,
+    /// L4-WP05: set this member's own name in a group (an empty name clears it). Signed with the
+    /// comms key and sent to the group; every member checks it before applying it.
+    SetName {
+        group: String,
+        name: String,
+    },
+    /// L4-WP05: set (or with `nick: null` clear) a member's nickname. Owner or admin only, per
+    /// the role rules; a refusal answers `Error`.
+    SetNick {
+        group: String,
+        member: String,
+        #[serde(default)]
+        nick: Option<String>,
+    },
 }
 
 /// One roster entry: the member address (hex) + role string.
@@ -117,6 +131,14 @@ pub enum Request {
 pub struct RosterEntry {
     pub address: String,
     pub role: String,
+    /// L4-WP05: the member's own name, a nickname and who set it (hex address). Null when unset;
+    /// older clients ignore them.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub nick_by: Option<String>,
 }
 
 /// One group in a listing.
@@ -133,6 +155,14 @@ pub struct GroupView {
 pub struct MsgView {
     pub sender: String,
     pub body: String,
+    /// L4-WP06: the sender's send time (ms since the Unix epoch) from inside the MLS plaintext,
+    /// a sender claim; `null` for an unframed message. Absent in an older daemon's answer.
+    #[serde(default)]
+    pub sent_at_ms: Option<u64>,
+    /// L4-WP06: this daemon's wall clock at decrypt (ms since the Unix epoch). Always set by this
+    /// daemon; absent in an older daemon's answer.
+    #[serde(default)]
+    pub received_at_ms: Option<u64>,
 }
 
 /// A response to the client. `type` tags the variant.
@@ -166,6 +196,16 @@ pub enum Response {
     /// relay is configured but the link is down, so relayed ops will fail until it reconnects.
     RelayStatus {
         connected: bool,
+        /// While the link is down: seconds until the daemon redials it (absent when up, or for
+        /// the in-process relay).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_in_secs: Option<u64>,
+        /// While the link is down: why the last redial or sign-in failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+        /// While the link is down: failed redials in a row.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        failures: u32,
     },
     /// The groups `JoinPending` just joined (hex ids; empty = nothing was pending).
     Joined {
@@ -217,8 +257,17 @@ fn parse_addr(hex_str: &str) -> Result<WalletAddress, String> {
     Ok(WalletAddress(arr))
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// Map one request onto the daemon. Never panics — every failure becomes an `Error` response.
 pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
+    // A session the relay's background supervisor redialed gets its KeyPackage republished before
+    // the next group op. The status probe is answered from the current state and never waits.
+    if !matches!(req, Request::RelayStatus) {
+        daemon.ensure_relay();
+    }
     match req {
         Request::CreateGroup { name } => match daemon.create_group(name) {
             Ok(gid) => Response::GroupCreated {
@@ -282,6 +331,8 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                         .map(|m| MsgView {
                             sender: hex::encode(m.sender.0),
                             body: m.body,
+                            sent_at_ms: m.sent_at_ms,
+                            received_at_ms: Some(m.received_at_ms),
                         })
                         .collect(),
                 },
@@ -295,13 +346,16 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                 Ok(g) => g,
                 Err(m) => return Response::Error { message: m },
             };
-            match daemon.roster(gid) {
+            match daemon.roster_names(gid) {
                 Ok(rows) => Response::Roster {
                     members: rows
                         .into_iter()
-                        .map(|(addr, role)| RosterEntry {
-                            address: hex::encode(addr.0),
-                            role: role_str(role).to_string(),
+                        .map(|r| RosterEntry {
+                            address: hex::encode(r.wallet.0),
+                            role: role_str(r.role).to_string(),
+                            name: r.name,
+                            nick: r.nick,
+                            nick_by: r.nick_by.map(|a| hex::encode(a.0)),
                         })
                         .collect(),
                 },
@@ -507,9 +561,20 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
         }
         // Flag-A — a pure health query: never touches group/MLS state, never fails (a down link is a
         // valid answer, `connected: false`, not an error).
-        Request::RelayStatus => Response::RelayStatus {
-            connected: daemon.relay_connected(),
-        },
+        Request::RelayStatus => {
+            let connected = daemon.relay_connected();
+            let link = if connected {
+                Default::default()
+            } else {
+                daemon.relay_link_status()
+            };
+            Response::RelayStatus {
+                connected,
+                retry_in_secs: link.retry_in_secs,
+                last_error: link.last_error,
+                failures: link.failures,
+            }
+        }
         Request::JoinPending => match daemon.join_pending() {
             Ok(gids) => Response::Joined {
                 groups: gids.into_iter().map(|g| hex::encode(g.0)).collect(),
@@ -521,5 +586,39 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
         Request::Whoami => Response::Whoami {
             address: format!("0x{}", hex::encode(daemon.owner().0)),
         },
+        Request::SetName { group, name } => {
+            let gid = match parse_gid(&group) {
+                Ok(g) => g,
+                Err(m) => return Response::Error { message: m },
+            };
+            let name = Some(name.as_str()).filter(|n| !n.trim().is_empty());
+            match daemon.set_name(gid, name) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::SetNick {
+            group,
+            member,
+            nick,
+        } => {
+            let gid = match parse_gid(&group) {
+                Ok(g) => g,
+                Err(m) => return Response::Error { message: m },
+            };
+            let addr = match parse_addr(&member) {
+                Ok(a) => a,
+                Err(m) => return Response::Error { message: m },
+            };
+            let nick = nick.as_deref().filter(|n| !n.trim().is_empty());
+            match daemon.set_nick(gid, addr, nick) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
     }
 }

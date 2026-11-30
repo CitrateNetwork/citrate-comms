@@ -98,6 +98,13 @@ jobs:
           TAG_INPUT: ${{ github.event.inputs.tag }}
         run: |
           if [ -n "$TAG_INPUT" ]; then TAG="$TAG_INPUT"; else TAG="${GITHUB_REF##*/}"; fi
+          # The tag is interpolated into later run: lines and the release name, and is
+          # written to GITHUB_OUTPUT (where a newline would add extra outputs): accept
+          # only a vX.Y.Z[-suffix] version tag.
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::not a vX.Y.Z[-suffix] release tag" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "git_rev=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -146,11 +153,19 @@ jobs:
           cp -r deploy/* release-staging/deploy/
           cp deploy/DEPLOY.md release-staging/
 
+      # The accepted list is deny.toml `[advisories] ignore`, the same list the PR gate
+      # (rust-deps-audit.yml) uses; the script fails on any expired time-boxed entry.
       - name: cargo-audit gate (blocking)
         run: |
+          set -o pipefail
           docker run --rm -v "$PWD":/work -w /work citrate-comms-builder:${{ steps.tag.outputs.tag }} \
-            cargo audit > release-staging/sbom/cargo-audit.txt
-          cat release-staging/sbom/cargo-audit.txt
+            bash -c 'bash scripts/ci/accepted_advisories.sh --self-test &&
+                     bash scripts/ci/check_libcrux_not_compiled.sh --self-test &&
+                     bash scripts/ci/check_libcrux_not_compiled.sh &&
+                     bash scripts/ci/check_dalek_backend.sh --self-test &&
+                     bash scripts/ci/check_dalek_backend.sh &&
+                     bash scripts/ci/accepted_advisories.sh --cargo-audit' \
+            | tee release-staging/sbom/cargo-audit.txt
 
       - name: SBOM (CycloneDX)
         run: |

@@ -47,7 +47,12 @@ const KDF_CONTEXT: &str = "citrate-comms daemon mls-state v1";
 const AEAD_AAD: &[u8] = b"citrate-comms daemon mls-state v1";
 
 /// On-disk format version (the plaintext record's own tag, distinct from the AAD).
-const STATE_VERSION: u32 = 1;
+/// 2 (L4-WP05): members carry `name`, `nick` and `nick_by`. Version 1 files are read by the
+/// explicit v1 reader in [`load_state`] (no names). The next format change chains from 2.
+const STATE_VERSION: u32 = 2;
+
+/// The version-1 format: the same record without member names.
+const STATE_VERSION_V1: u32 = 1;
 
 /// AES-256-GCM-SIV nonce length (96-bit).
 const NONCE_LEN: usize = 12;
@@ -77,6 +82,19 @@ pub struct PersistedMember {
     pub wallet: WalletAddress,
     pub sig_pubkey: Vec<u8>,
     pub role: Role,
+    /// L4-WP05 (state v2): the member's own name, a nickname and who set it. Absent in v1.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub nick_by: Option<WalletAddress>,
+    /// #69: the issue time and issuer of the applied self name and nickname. Additive (serde
+    /// default), so the state version is unchanged and a reader without them ignores them.
+    #[serde(default)]
+    pub name_stamp: Option<crate::names::NameStamp>,
+    #[serde(default)]
+    pub nick_stamp: Option<crate::names::NameStamp>,
 }
 
 /// One group as persisted: the daemon's public [`GroupId`], the raw MLS group id
@@ -261,13 +279,31 @@ pub fn load_state(
         Err(e) => return Err(PersistError::Io(format!("read {}: {e}", path.display()))),
     };
     let plaintext = open(key, &blob)?;
-    let state: StateFile =
+    let mut state: StateFile =
         ciborium::from_reader(&plaintext[..]).map_err(|e| PersistError::Decode(e.to_string()))?;
-    if state.version != STATE_VERSION {
-        return Err(PersistError::Decode(format!(
-            "unsupported state version {} (expected {STATE_VERSION})",
-            state.version
-        )));
+    match state.version {
+        STATE_VERSION => {}
+        // The v1 reader: v1 has no member names, so a v1 file that carries any is not one.
+        STATE_VERSION_V1 => {
+            let named = state.groups.iter().flat_map(|g| &g.members).any(|m| {
+                m.name.is_some()
+                    || m.nick.is_some()
+                    || m.nick_by.is_some()
+                    || m.name_stamp.is_some()
+                    || m.nick_stamp.is_some()
+            });
+            if named {
+                return Err(PersistError::Decode(
+                    "a version 1 state file carries member names".into(),
+                ));
+            }
+            state.version = STATE_VERSION;
+        }
+        v => {
+            return Err(PersistError::Decode(format!(
+                "unsupported state version {v} (expected {STATE_VERSION_V1} or {STATE_VERSION})"
+            )))
+        }
     }
     if state.identity != expected_identity {
         return Err(PersistError::IdentityMismatch);
@@ -299,6 +335,11 @@ mod tests {
                     wallet: WalletAddress([0xabu8; 20]),
                     sig_pubkey: vec![5, 6],
                     role: Role::Owner,
+                    name: None,
+                    nick: None,
+                    nick_by: None,
+                    name_stamp: None,
+                    nick_stamp: None,
                 }],
             }],
         )
@@ -377,6 +418,129 @@ mod tests {
         let back = load_state(&dir, &key, &id).unwrap().expect("loads");
         assert_eq!(back.inbox, state.inbox);
         assert_eq!(back.consumed, state.consumed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_v1_file_loads_into_v2_with_no_names() {
+        // L4-WP05: a file written by a version-1 daemon (no name fields anywhere) loads under the
+        // explicit v1 reader, with no names, roles and groups intact.
+        #[derive(Serialize)]
+        struct MemberV1 {
+            wallet: WalletAddress,
+            sig_pubkey: Vec<u8>,
+            role: Role,
+        }
+        #[derive(Serialize)]
+        struct GroupV1 {
+            id: GroupId,
+            mls_group_id: Vec<u8>,
+            name: String,
+            epoch: u64,
+            members: Vec<MemberV1>,
+        }
+        #[derive(Serialize)]
+        struct StateV1 {
+            version: u32,
+            identity: Vec<u8>,
+            sig_pubkey: Vec<u8>,
+            mls_snapshot: Vec<u8>,
+            groups: Vec<GroupV1>,
+            inbox: Vec<comms_proto::Envelope>,
+            consumed: Vec<PersistedWindow>,
+        }
+        let dir = tmp_dir();
+        let key = derive_state_key(b"seed-material-v1");
+        let id = [0x33u8; 20];
+        let v1 = StateV1 {
+            version: 1,
+            identity: id.to_vec(),
+            sig_pubkey: vec![1, 2],
+            mls_snapshot: vec![3],
+            groups: vec![GroupV1 {
+                id: GroupId([7u8; 32]),
+                mls_group_id: vec![1],
+                name: "deals".into(),
+                epoch: 3,
+                members: vec![MemberV1 {
+                    wallet: WalletAddress([0xabu8; 20]),
+                    sig_pubkey: vec![5],
+                    role: Role::Admin,
+                }],
+            }],
+            inbox: Vec::new(),
+            consumed: Vec::new(),
+        };
+        let mut pt = Vec::new();
+        ciborium::into_writer(&v1, &mut pt).unwrap();
+        ensure_state_dir(&dir).unwrap();
+        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        let back = load_state(&dir, &key, &id)
+            .unwrap()
+            .expect("a v1 file loads");
+        assert_eq!(
+            back.version, STATE_VERSION,
+            "migrated to the current version in memory"
+        );
+        assert_eq!(STATE_VERSION, 2);
+        let m = &back.groups[0].members[0];
+        assert_eq!(m.role, Role::Admin);
+        assert_eq!((&m.name, &m.nick, &m.nick_by), (&None, &None, &None));
+        // Written back, it is a v2 file with the names it now carries.
+        let mut st = back;
+        st.groups[0].members[0].name = Some("Ana".into());
+        write_state(&dir, &key, &st).unwrap();
+        let again = load_state(&dir, &key, &id).unwrap().expect("v2 loads");
+        assert_eq!(again.groups[0].members[0].name.as_deref(), Some("Ana"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_v2_loaded_by_reader_that_ignores_names() {
+        // Rollback (L4-WP05 risks): a v2 reader that does not know the name fields still loads a
+        // v2 file with names in it; the fields are simply ignored.
+        #[derive(Deserialize)]
+        struct MemberNoNames {
+            wallet: WalletAddress,
+            role: Role,
+        }
+        #[derive(Deserialize)]
+        struct GroupNoNames {
+            members: Vec<MemberNoNames>,
+        }
+        #[derive(Deserialize)]
+        struct StateNoNames {
+            version: u32,
+            groups: Vec<GroupNoNames>,
+        }
+        let mut st = sample(&[0x44; 20]);
+        st.groups[0].members[0].name = Some("Ana".into());
+        st.groups[0].members[0].nick = Some("Gardener".into());
+        st.groups[0].members[0].nick_by = Some(WalletAddress([0x55; 20]));
+        let mut pt = Vec::new();
+        ciborium::into_writer(&st, &mut pt).unwrap();
+        let back: StateNoNames = ciborium::from_reader(&pt[..]).expect("names are ignored");
+        assert_eq!(back.version, 2);
+        assert_eq!(
+            back.groups[0].members[0].wallet,
+            WalletAddress([0xabu8; 20])
+        );
+        assert_eq!(back.groups[0].members[0].role, Role::Owner);
+    }
+
+    #[test]
+    fn an_unknown_state_version_fails_closed() {
+        let dir = tmp_dir();
+        let key = derive_state_key(b"seed-material-v9");
+        let id = [0x66u8; 20];
+        let mut st = sample(&id);
+        st.version = 9;
+        let mut pt = Vec::new();
+        ciborium::into_writer(&st, &mut pt).unwrap();
+        ensure_state_dir(&dir).unwrap();
+        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        let err = load_state(&dir, &key, &id).expect_err("an unknown version is refused");
+        assert!(matches!(err, PersistError::Decode(_)), "got {err:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
