@@ -31,7 +31,7 @@ Init ==
     /\ chain = << Genesis >>
     /\ anchor = 0
 
-Append(pl) ==
+AppendRecord(pl) ==
     /\ Len(chain) < MaxLen
     /\ LET head == chain[Len(chain)]
            seq  == head.seq + 1
@@ -47,7 +47,7 @@ Anchor(block) ==
     /\ UNCHANGED chain
 
 Next ==
-    \/ \E pl \in Payloads : Append(pl)
+    \/ \E pl \in Payloads : AppendRecord(pl)
     \/ \E block \in 1 .. MaxLen + 10 : Anchor(block)
 
 Spec == Init /\ [][Next]_vars
