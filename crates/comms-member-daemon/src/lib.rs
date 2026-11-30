@@ -16,6 +16,7 @@
 
 use comms_core::identity::EthWallet;
 use comms_core::mls::{GroupHandle, MlsMember};
+use comms_core::mls_suite::{self, Suite};
 use comms_core::rbac;
 use comms_proto::{
     ClaimSubmission, Envelope, EnvelopeKind, EpochId, GroupId, KeyPackagePublication, Role,
@@ -168,6 +169,9 @@ pub struct MemberDaemon {
     /// `Some` = snapshot every MLS + registry mutation to an encrypted file and rehydrate
     /// it on startup.
     persist: Option<PersistCtx>,
+    /// L9-WP09: create new groups on the PQ suite (0x004E) and keep a PQ KeyPackage published
+    /// beside the classic one. From `CITRATE_COMMS_PQ_MLS` at start-up; off by default.
+    pq_mls: bool,
     /// GC-2: why recent incoming role grants were refused (newest last, bounded by
     /// [`GRANT_LOG_CAP`]). In memory only.
     grant_log: Vec<String>,
@@ -513,6 +517,14 @@ impl MemberDaemon {
         login(relay.as_mut(), &wallet, &domain, d_now)?;
         d_now += 1;
         publish_kp(relay.as_mut(), &wallet, &mls, &domain, d_now)?;
+        // L9-WP09: with the flag on, a PQ KeyPackage too, so PQ groups can add this member.
+        let pq_mls =
+            mls_suite::pq_mls_enabled(std::env::var(mls_suite::PQ_MLS_ENV).ok().as_deref())
+                .map_err(DaemonError::Mls)?;
+        if pq_mls {
+            d_now += 1;
+            publish_kp_for(relay.as_mut(), &wallet, &mls, &domain, d_now, Suite::Pq)?;
+        }
         // A networked relay signs in again by itself after a redial (in the background, so no
         // request waits on it). It gets its own copy of the comms key, in this process only.
         let signer_wallet = EthWallet::from_secret_key(&wallet.secret_bytes())
@@ -531,6 +543,7 @@ impl MemberDaemon {
             groups,
             now: d_now + 1,
             persist,
+            pq_mls,
             grant_log: Vec::new(),
             inbox,
             consumed,
@@ -764,6 +777,35 @@ impl MemberDaemon {
     }
 
     /// The owner's wallet address.
+    /// L9-WP09: whether new groups are created on the PQ suite.
+    pub fn pq_mls(&self) -> bool {
+        self.pq_mls
+    }
+
+    /// L9-WP09: turn PQ groups on for this daemon (as `CITRATE_COMMS_PQ_MLS=1` does at start-up)
+    /// and publish a PQ KeyPackage. Groups that already exist keep their suite.
+    pub fn enable_pq_mls(&mut self) -> Result<(), DaemonError> {
+        let now = self.tick();
+        publish_kp_for(
+            self.relay.as_mut(),
+            &self.wallet,
+            &self.mls,
+            &self.domain,
+            now,
+            Suite::Pq,
+        )?;
+        self.pq_mls = true;
+        self.persist_state()
+    }
+
+    /// L9-WP09: the ciphersuite codepoint of `gid` (0x0001 classic, 0x004E PQ).
+    pub fn group_ciphersuite(&self, gid: GroupId) -> Option<u16> {
+        self.groups
+            .iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.handle.ciphersuite())
+    }
+
     pub fn owner(&self) -> WalletAddress {
         self.wallet.address()
     }
@@ -781,8 +823,14 @@ impl MemberDaemon {
     /// `owned`: name this member as owner in the group context (GC-2). Always true outside
     /// tests; `false` reproduces a group made before 0.6.0.
     fn create_group_inner(&mut self, name: String, owned: bool) -> Result<GroupId, DaemonError> {
+        let suite = if self.pq_mls {
+            Suite::Pq
+        } else {
+            Suite::Classic
+        };
         let handle = if owned {
-            self.mls.create_group_owned(self.wallet.address().0)
+            self.mls
+                .create_group_owned_with(self.wallet.address().0, suite)
         } else {
             self.mls.create_group()
         }
@@ -1148,9 +1196,17 @@ impl MemberDaemon {
     ) -> Result<AddResult, DaemonError> {
         let owner = self.wallet.address();
         let now = self.tick();
+        // L9-WP09: a KeyPackage of the group's own suite (a PQ group takes only PQ packages).
+        let suite = self
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.handle.ciphersuite())
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let want = (suite == comms_core::kp_header::PQ_SUITE).then_some(suite);
         let kp = self
             .relay
-            .take_key_package(&member)
+            .take_key_package_for(&member, want)
             .map_err(DaemonError::Relay)?
             .ok_or_else(|| DaemonError::NoKeyPackage(hex::encode(member.0)))?;
         // The relay is untrusted (RFC 9420 §3; `01_SCOPE.md` §2). Verify HERE, in
@@ -1765,13 +1821,28 @@ impl MemberDaemon {
             return;
         }
         self.now = self.now.max(wall_ms()) + 1;
-        match publish_kp(
+        let republished = publish_kp(
             self.relay.as_mut(),
             &self.wallet,
             &self.mls,
             &self.domain,
             self.now,
-        ) {
+        )
+        .and_then(|()| {
+            if !self.pq_mls {
+                return Ok(());
+            }
+            self.now += 1;
+            publish_kp_for(
+                self.relay.as_mut(),
+                &self.wallet,
+                &self.mls,
+                &self.domain,
+                self.now,
+                Suite::Pq,
+            )
+        });
+        match republished {
             Ok(()) => {
                 self.now += 1;
                 self.relay.session_ready();
@@ -1825,12 +1896,24 @@ pub fn publish_kp(
     domain: &str,
     now: u64,
 ) -> Result<(), DaemonError> {
+    publish_kp_for(relay, w, m, domain, now, Suite::Classic)
+}
+
+/// L9-WP09: [`publish_kp`] for `suite` (a PQ group can add only a member with a PQ package).
+pub fn publish_kp_for(
+    relay: &mut dyn Relay,
+    w: &EthWallet,
+    m: &MlsMember,
+    domain: &str,
+    now: u64,
+    suite: Suite,
+) -> Result<(), DaemonError> {
     let sig_pub = m.sig_pubkey();
     let nonce = relay.issue_challenge(now).map_err(DaemonError::Relay)?;
     let pubn = KeyPackagePublication {
         wallet: w.address(),
         key_package: m
-            .fresh_key_package()
+            .fresh_key_package_for(suite)
             .map_err(|e| DaemonError::Mls(e.to_string()))?,
         mls_sig_pubkey: sig_pub.clone(),
         binding_attestation: w.sign_binding(&sig_pub, domain, &nonce).to_vec(),
