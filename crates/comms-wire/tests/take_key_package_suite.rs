@@ -14,7 +14,9 @@ enum OldClientFrame {
     Authenticate,
     #[allow(dead_code)]
     PublishKeyPackage,
-    TakeKeyPackage { wallet: WalletAddress },
+    TakeKeyPackage {
+        wallet: WalletAddress,
+    },
 }
 
 const W: WalletAddress = WalletAddress([0x42; 20]);

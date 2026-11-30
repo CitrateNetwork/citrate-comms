@@ -653,11 +653,33 @@ impl DeliveryService {
     /// Consume a KeyPackage for `wallet` (one-time-use) — called by an admin who is
     /// about to add that wallet to a group. The on-disk queue is updated so a consumed
     /// package does not reappear after restart.
+    ///
+    /// L9-WP09: a classic take; it never hands out a PQ package (see
+    /// [`Self::take_key_package_for`]).
     pub fn take_key_package(&mut self, wallet: &WalletAddress) -> Option<KeyPackagePublication> {
-        let popped = self
-            .key_packages
-            .get_mut(wallet)
-            .and_then(|q| q.pop_front());
+        self.take_key_package_for(wallet, None)
+    }
+
+    /// L9-WP09: consume the oldest KeyPackage of `suite` for `wallet`. `None` is a classic take:
+    /// the oldest package that is not a PQ one (packages that are not MLS headers count as
+    /// classic, as before). `Some(PQ_SUITE)` takes only PQ packages; any other suite gets none.
+    /// The suite comes from the package's fixed TLS header ([`comms_core::kp_header`]); the relay
+    /// still links no MLS.
+    pub fn take_key_package_for(
+        &mut self,
+        wallet: &WalletAddress,
+        suite: Option<u16>,
+    ) -> Option<KeyPackagePublication> {
+        use comms_core::kp_header::{suite_of, PQ_SUITE};
+        let wanted = |p: &KeyPackagePublication| match suite {
+            None => suite_of(&p.key_package) != Some(PQ_SUITE),
+            Some(PQ_SUITE) => suite_of(&p.key_package) == Some(PQ_SUITE),
+            Some(_) => false,
+        };
+        let popped = self.key_packages.get_mut(wallet).and_then(|q| {
+            let i = q.iter().position(wanted)?;
+            q.remove(i)
+        });
         if popped.is_some() {
             let _ = self.persist_keypackages(wallet);
         }

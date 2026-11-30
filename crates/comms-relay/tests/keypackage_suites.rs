@@ -73,7 +73,9 @@ fn a_classic_take_never_returns_a_pq_package() {
     login(&mut relay, &bob);
     publish(&mut relay, &bob, kp_bytes(PQ_SUITE, 1), 1);
     publish(&mut relay, &bob, kp_bytes(0x0001, 2), 2);
-    let got = relay.take_key_package(&bob.address()).expect("classic package");
+    let got = relay
+        .take_key_package(&bob.address())
+        .expect("classic package");
     assert_eq!(kp_header::suite_of(&got.key_package), Some(0x0001));
     // Only the PQ one is left, and a classic take does not hand it out.
     assert!(relay.take_key_package(&bob.address()).is_none());
@@ -111,8 +113,12 @@ fn an_unaccepted_suite_take_returns_nothing() {
     let mut relay = relay_with(&owner);
     login(&mut relay, &bob);
     publish(&mut relay, &bob, kp_bytes(0x004D, 1), 1);
-    assert!(relay.take_key_package_for(&bob.address(), Some(0x004D)).is_none());
-    assert!(relay.take_key_package_for(&bob.address(), Some(0x0003)).is_none());
+    assert!(relay
+        .take_key_package_for(&bob.address(), Some(0x004D))
+        .is_none());
+    assert!(relay
+        .take_key_package_for(&bob.address(), Some(0x0003))
+        .is_none());
 }
 
 #[test]

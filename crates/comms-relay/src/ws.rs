@@ -407,7 +407,7 @@ impl RelayServer {
                     Err(e) => send_err(out_tx, &e.to_string()),
                 }
             }
-            ClientFrame::TakeKeyPackage { wallet } => {
+            ClientFrame::TakeKeyPackage { wallet, suite } => {
                 // CM2-B-A004: consuming a wallet's one-time KeyPackage is destructive
                 // (it pops the directory and persists the result). It MUST require an
                 // authenticated session — otherwise any unauthenticated network peer
@@ -416,7 +416,12 @@ impl RelayServer {
                 let Some(_addr) = *authed else {
                     return send_err(out_tx, "not authenticated");
                 };
-                let kp = { self.service.lock().await.take_key_package(&wallet) };
+                let kp = {
+                    self.service
+                        .lock()
+                        .await
+                        .take_key_package_for(&wallet, suite)
+                };
                 let _ = out_tx.send(ServerFrame::KeyPackage(kp));
             }
             ClientFrame::SubmitClaim(sub) => {
