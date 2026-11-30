@@ -81,6 +81,24 @@ A creates a channel and invites B; B joins automatically; the header pill goes
 Re-run `deploy/push.sh` — it rsyncs the new source and rebuilds. The `.env` (and its
 master key) and the RocksDB store are preserved across redeploys.
 
+### TLS policy (post-quantum key exchange)
+The committed `deploy/Caddyfile` serves **TLS 1.3 only** and offers the hybrid
+post-quantum group **X25519MLKEM768** first, with `x25519` as the fallback for older
+clients. It needs **Caddy 2.10 or newer**; `caddy validate` rejects the block on an older
+Caddy, so check `caddy version` before reloading. CI proves the committed file with
+`deploy/tests/caddy_tls_ci.sh` (workflow `deploy-tls`).
+
+`bootstrap-droplet.sh` leaves an existing site block untouched, so on a droplet that
+already serves the relay, copy the `tls { ... }` block from `deploy/Caddyfile` into that
+site block in `/etc/caddy/Caddyfile` by hand, then:
+```bash
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && systemctl reload caddy
+```
+Verify from a laptop with OpenSSL 3.5+ (all four checks must PASS):
+```bash
+deploy/tests/tls_probe.sh comms.<yourdomain>
+```
+
 ## Security notes
 - **Back up the master key** (`/opt/citrate-comms/.env`, `CITRATE_COMMS_MASTER_KEY`).
   Losing it makes the at-rest store unreadable. It never leaves the droplet.
