@@ -18,7 +18,7 @@
 (* and comms-core/src/mls.rs (epoch advances by exactly 1 per applied      *)
 (* Commit; a removed member loses the new epoch secret).                   *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Integers, FiniteSets
 
 CONSTANTS
     Members,        \* set of member ids, e.g. {a, b, c}
