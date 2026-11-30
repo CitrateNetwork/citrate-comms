@@ -154,17 +154,6 @@ pub enum Inbound {
     System { text: String },
 }
 
-/// Install the rustls `ring` crypto provider as the process default exactly once. rustls
-/// 0.23 has no built-in default, so any `wss://` dial PANICS without this. Idempotent: a
-/// second call (provider already installed) is a no-op.
-fn ensure_tls_provider() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 impl NetSession {
     /// Connect to `url` and SIWE-authenticate `wallet` for `domain`. Use `wss://…` across
     /// the internet; loopback `ws://…` is fine locally. `allow_insecure` permits plaintext
@@ -205,7 +194,8 @@ impl NetSession {
         now: u64,
         allow_insecure: bool,
     ) -> Result<PendingLogin, NetError> {
-        ensure_tls_provider(); // rustls needs a provider before any wss:// dial
+        // rustls needs a provider before any wss:// dial: hybrid X25519MLKEM768 first (L9-WP07).
+        comms_wire::tls::install();
         let (client, nonce) = if allow_insecure {
             RelayClient::connect_insecure(url).await
         } else {
