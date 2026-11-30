@@ -287,6 +287,8 @@ fn relay_status_op_reports_connected_for_the_in_process_relay() {
 struct FlakySubmitRelay {
     inner: crate::relay::InProcessRelay,
     fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// L9-WP09 review (R5 N2): answer a PQ take with a classic package, as a lying relay would.
+    lie_about_suite: bool,
 }
 
 impl crate::relay::Relay for FlakySubmitRelay {
@@ -313,6 +315,16 @@ impl crate::relay::Relay for FlakySubmitRelay {
         wallet: &WalletAddress,
     ) -> Result<Option<comms_proto::KeyPackagePublication>, String> {
         self.inner.take_key_package(wallet)
+    }
+    fn take_key_package_for(
+        &mut self,
+        wallet: &WalletAddress,
+        suite: Option<u16>,
+    ) -> Result<Option<comms_proto::KeyPackagePublication>, String> {
+        if self.lie_about_suite && suite.is_some() {
+            return self.inner.take_key_package(wallet);
+        }
+        self.inner.take_key_package_for(wallet, suite)
     }
     fn submit_claim(
         &mut self,
@@ -413,6 +425,7 @@ fn send_persists_the_advanced_ratchet_even_when_the_relay_answer_is_lost() {
     let relay = FlakySubmitRelay {
         inner: crate::relay::InProcessRelay::new(domain, wallet.address()).expect("relay"),
         fail: fail.clone(),
+        lie_about_suite: false,
     };
     let mut d = MemberDaemon::new_with_relay_persistent(
         wallet,
@@ -867,4 +880,154 @@ fn name_stamps_survive_restart() {
     assert_eq!(g.members.iter().find(|m| m.wallet == owner_addr).and_then(|m| m.name_stamp), name_stamp);
     assert_eq!(g.members.iter().find(|m| m.wallet == bob.address()).and_then(|m| m.nick_stamp), nick_stamp);
     assert_eq!(nick_stamp.map(|s| s.by), Some(owner_addr));
+}
+
+// ── L9-WP09 part 2b: PQ groups behind CITRATE_COMMS_PQ_MLS ──
+
+#[test]
+fn characterize_groups_are_classic_without_the_pq_flag() {
+    let mut d = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon up");
+    assert!(!d.pq_mls(), "off by default");
+    let gid = d.create_group("deals").expect("create");
+    assert_eq!(d.group_ciphersuite(gid), Some(0x0001));
+}
+
+#[test]
+fn a_pq_owner_creates_a_pq_group_and_adds_a_member_by_their_pq_key_package() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.enable_pq_mls().expect("pq on");
+    assert!(owner.pq_mls());
+    let gid = owner.create_group("deals").expect("create");
+    assert_eq!(owner.group_ciphersuite(gid), Some(0x004E));
+
+    // Bob publishes a classic package first and a PQ one second: the PQ group takes the PQ one.
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &bob_w, domain, 2000).expect("bob login");
+        publish_kp(relay, &bob_w, &bob_m, domain, 2001).expect("bob classic kp");
+        publish_kp_for(relay, &bob_w, &bob_m, domain, 2002, Suite::Pq).expect("bob pq kp");
+    }
+    let add = owner.add_member(gid, bob_w.address()).expect("add bob");
+    let mut bob_g = bob_m
+        .join(&add.welcome, &add.ratchet_tree)
+        .expect("bob joins");
+    assert_eq!(bob_g.ciphersuite(), 0x004E);
+
+    let ct = bob_g.send(&bob_m, b"pq hello owner").expect("bob encrypts");
+    let owner_addr = owner.owner();
+    owner
+        .relay_mut()
+        .submit_as(
+            bob_w.address(),
+            Envelope {
+                group_id: gid,
+                epoch: EpochId(1),
+                kind: EnvelopeKind::Application,
+                sender: bob_w.address(),
+                recipients: vec![owner_addr],
+                ciphertext: ct,
+                group_seq: None,
+            },
+            3000,
+        )
+        .expect("bob submits");
+    let msgs = owner.poll_messages(gid).expect("owner polls");
+    assert_eq!(msgs.len(), 1, "got {msgs:?}");
+    assert_eq!(msgs[0].body, "pq hello owner");
+}
+
+#[test]
+fn a_pq_group_cannot_add_a_member_with_only_a_classic_key_package() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.enable_pq_mls().expect("pq on");
+    let gid = owner.create_group("deals").expect("create");
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &bob_w, domain, 2000).expect("bob login");
+        publish_kp(relay, &bob_w, &bob_m, domain, 2001).expect("bob classic kp");
+    }
+    match owner.add_member(gid, bob_w.address()) {
+        Err(DaemonError::NoKeyPackage(_)) => {}
+        Err(e) => panic!("wrong refusal: {e}"),
+        Ok(_) => panic!("a PQ group must not take a classic package"),
+    }
+    // The classic package is still there for a classic group.
+    let classic = owner.relay_mut().take_key_package(&bob_w.address()).expect("relay");
+    assert!(classic.is_some());
+}
+
+#[test]
+fn a_classic_group_of_a_pq_owner_still_takes_classic_packages() {
+    // Groups created before the flag was turned on stay classic and keep working.
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    let old = owner.create_group("old").expect("create");
+    owner.enable_pq_mls().expect("pq on");
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &bob_w, domain, 2000).expect("bob login");
+        publish_kp_for(relay, &bob_w, &bob_m, domain, 2001, Suite::Pq).expect("bob pq kp");
+        publish_kp(relay, &bob_w, &bob_m, domain, 2002).expect("bob classic kp");
+    }
+    assert_eq!(owner.group_ciphersuite(old), Some(0x0001));
+    let add = owner.add_member(old, bob_w.address()).expect("add bob");
+    let bob_g = bob_m.join(&add.welcome, &add.ratchet_tree).expect("join");
+    assert_eq!(bob_g.ciphersuite(), 0x0001);
+}
+
+#[test]
+fn turning_pq_on_publishes_a_pq_key_package() {
+    let domain = "relay.test";
+    let mut d = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("daemon up");
+    let me = d.owner();
+    d.enable_pq_mls().expect("pq on");
+    let pq = d
+        .relay_mut()
+        .take_key_package_for(&me, Some(comms_core::kp_header::PQ_SUITE))
+        .expect("relay")
+        .expect("a PQ package was published");
+    assert_eq!(comms_core::kp_header::suite_of(&pq.key_package), Some(0x004E));
+}
+
+#[test]
+fn a_lying_relay_cannot_put_a_classic_member_into_a_pq_group() {
+    // R5 N2: the relay answers the PQ take with the member's classic package. The daemon's own
+    // checks (OpenMLS refuses a package of another suite) must refuse the add, and the group must
+    // stay PQ and usable.
+    let domain = "relay.test";
+    let wallet = EthWallet::generate();
+    let relay = FlakySubmitRelay {
+        inner: crate::relay::InProcessRelay::new(domain, wallet.address()).expect("relay"),
+        fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        lie_about_suite: true,
+    };
+    let mut owner =
+        MemberDaemon::new_with_relay(wallet, Box::new(relay), domain, 1000).expect("owner up");
+    owner.enable_pq_mls().expect("pq on");
+    let gid = owner.create_group("deals").expect("create");
+    assert_eq!(owner.group_ciphersuite(gid), Some(0x004E));
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &bob_w, domain, 2000).expect("bob login");
+        publish_kp(relay, &bob_w, &bob_m, domain, 2001).expect("bob classic kp");
+    }
+    assert!(
+        owner.add_member(gid, bob_w.address()).is_err(),
+        "a classic package handed out for a PQ take must be refused"
+    );
+    assert_eq!(owner.group_ciphersuite(gid), Some(0x004E), "the group keeps its suite");
+    let g = owner.groups.iter().find(|g| g.id == gid).expect("group");
+    assert_eq!(g.epoch, 0, "no commit was made");
+    assert_eq!(g.members.len(), 1, "bob was not added");
+    owner.send(gid, "still works").expect("the group stays usable");
 }

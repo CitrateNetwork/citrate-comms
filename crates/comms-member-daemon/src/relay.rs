@@ -60,6 +60,18 @@ pub trait Relay: Send {
         &mut self,
         wallet: &WalletAddress,
     ) -> Result<Option<KeyPackagePublication>, String>;
+    /// L9-WP09: take a KeyPackage of `suite` (`None`: classic, the same as `take_key_package`).
+    /// The default serves only classic takes; a relay that can sort by suite overrides it.
+    fn take_key_package_for(
+        &mut self,
+        wallet: &WalletAddress,
+        suite: Option<u16>,
+    ) -> Result<Option<KeyPackagePublication>, String> {
+        match suite {
+            None => self.take_key_package(wallet),
+            Some(_) => Ok(None),
+        }
+    }
     /// CONNECT-S1 — submit a sealed claim to the relay's server-blind claims-inbox (pre-membership).
     fn submit_claim(
         &mut self,
@@ -200,6 +212,13 @@ impl Relay for InProcessRelay {
         wallet: &WalletAddress,
     ) -> Result<Option<KeyPackagePublication>, String> {
         Ok(self.0.take_key_package(wallet))
+    }
+    fn take_key_package_for(
+        &mut self,
+        wallet: &WalletAddress,
+        suite: Option<u16>,
+    ) -> Result<Option<KeyPackagePublication>, String> {
+        Ok(self.0.take_key_package_for(wallet, suite))
     }
     fn submit_claim(
         &mut self,
@@ -678,6 +697,14 @@ impl Relay for WsRelay {
     ) -> Result<Option<KeyPackagePublication>, String> {
         let wallet = *wallet;
         self.call(move |c| async move { c.take_key_package(wallet).await })
+    }
+    fn take_key_package_for(
+        &mut self,
+        wallet: &WalletAddress,
+        suite: Option<u16>,
+    ) -> Result<Option<KeyPackagePublication>, String> {
+        let wallet = *wallet;
+        self.call(move |c| async move { c.take_key_package_for(wallet, suite).await })
     }
     fn submit_claim(
         &mut self,
