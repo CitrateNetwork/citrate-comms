@@ -74,6 +74,10 @@ struct MemberInfo {
     /// issuer may still set it (see [`MemberDaemon::roster_names`]).
     nick: Option<String>,
     nick_by: Option<WalletAddress>,
+    /// #69: the issue time and issuer of the self name and of the nickname last applied (a clear
+    /// included), so an older assertion arriving later changes nothing.
+    name_stamp: Option<names::NameStamp>,
+    nick_stamp: Option<names::NameStamp>,
 }
 
 impl MemberInfo {
@@ -85,6 +89,8 @@ impl MemberInfo {
             name: None,
             nick: None,
             nick_by: None,
+            name_stamp: None,
+            nick_stamp: None,
         }
     }
 }
@@ -319,9 +325,13 @@ fn check_name(
     gid: GroupId,
     sender: WalletAddress,
     a: &names::NameAssertion,
+    now_ms: u64,
 ) -> Result<(), String> {
     if a.group != gid {
         return Err("name for another group".into());
+    }
+    if a.issued_at_ms > now_ms.saturating_add(names::NAME_MAX_FUTURE_MS) {
+        return Err("name issued too far in the future".into());
     }
     if a.issuer != sender {
         return Err("name not sent by its issuer".into());
@@ -346,18 +356,48 @@ fn check_name(
     }
 }
 
-/// L4-WP05: record a checked name assertion on its subject's roster row.
-fn apply_name(g: &mut GroupState, a: &names::NameAssertion) {
+/// L4-WP05: record a checked name assertion on its subject's roster row, only when it is newer
+/// than the one applied for that (subject, kind) (#69: issue time, then issuer address). Returns
+/// whether it changed the row. A nickname that lapsed with its issuer's role is not replaced by
+/// an older assertion from someone else; every receiver shows no nickname until a newer one.
+fn apply_name(g: &mut GroupState, a: &names::NameAssertion) -> bool {
     let Some(m) = g.members.iter_mut().find(|m| m.wallet == a.subject) else {
-        return;
+        return false;
     };
+    let stamp = names::NameStamp::of(a);
     match a.kind {
-        names::NameKind::SelfName => m.name = a.value.clone(),
+        names::NameKind::SelfName => {
+            if !stamp.supersedes(m.name_stamp) {
+                return false;
+            }
+            m.name = a.value.clone();
+            m.name_stamp = Some(stamp);
+        }
         names::NameKind::Nick => {
+            if !stamp.supersedes(m.nick_stamp) {
+                return false;
+            }
             m.nick = a.value.clone();
             m.nick_by = a.value.as_ref().map(|_| a.issuer);
+            m.nick_stamp = Some(stamp);
         }
     }
+    true
+}
+
+/// #69: the issue time for this member's next assertion on (subject, kind): now, or just after
+/// the one it has applied if that is later (a fast clock elsewhere), so its own change is never
+/// silently older than what it already shows.
+fn next_name_at(g: &GroupState, subject: WalletAddress, kind: names::NameKind, now_ms: u64) -> u64 {
+    let seen = g
+        .members
+        .iter()
+        .find(|m| m.wallet == subject)
+        .and_then(|m| match kind {
+            names::NameKind::SelfName => m.name_stamp,
+            names::NameKind::Nick => m.nick_stamp,
+        });
+    seen.map_or(now_ms, |s| now_ms.max(s.at.saturating_add(1)))
 }
 
 /// Upper bound on [`MemberDaemon::inbox`]: oldest envelopes beyond it are dropped, so a group that is
@@ -532,6 +572,8 @@ impl MemberDaemon {
                         name: m.name,
                         nick: m.nick,
                         nick_by: m.nick_by,
+                        name_stamp: m.name_stamp,
+                        nick_stamp: m.nick_stamp,
                     })
                     .collect(),
                 names_sent_epoch: None,
@@ -569,6 +611,8 @@ impl MemberDaemon {
                         name: m.name.clone(),
                         nick: m.nick.clone(),
                         nick_by: m.nick_by,
+                        name_stamp: m.name_stamp,
+                        nick_stamp: m.nick_stamp,
                     })
                     .collect(),
             })
@@ -1320,8 +1364,13 @@ impl MemberDaemon {
                         }
                         // L4-WP05: a name is applied (or refused), never shown as chat.
                         if let Some(parsed) = names::decode_name_message(&body) {
-                            match parsed.and_then(|a| check_name(g, gid, sender, &a).map(|()| a)) {
-                                Ok(a) => apply_name(g, &a),
+                            let now_ms = wall_ms();
+                            match parsed
+                                .and_then(|a| check_name(g, gid, sender, &a, now_ms).map(|()| a))
+                            {
+                                Ok(a) => {
+                                    apply_name(g, &a);
+                                }
                                 Err(why) => rejected.push(why),
                             }
                             continue;
@@ -1448,18 +1497,15 @@ impl MemberDaemon {
     /// key, sent to the group, and applied here once it went out.
     pub fn set_name(&mut self, gid: GroupId, name: Option<&str>) -> Result<(), DaemonError> {
         let me = self.wallet.address();
-        if !self.groups.iter().any(|g| g.id == gid) {
-            return Err(DaemonError::NoGroup(hex::encode(gid.0)));
-        }
-        let a = names::sign_name_assertion(
-            &self.wallet,
-            gid,
-            me,
-            names::NameKind::SelfName,
-            name,
-            wall_ms(),
-        )
-        .map_err(DaemonError::Name)?;
+        let g = self
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let at = next_name_at(g, me, names::NameKind::SelfName, wall_ms());
+        let a =
+            names::sign_name_assertion(&self.wallet, gid, me, names::NameKind::SelfName, name, at)
+                .map_err(DaemonError::Name)?;
         self.send_name(gid, &a)
     }
 
@@ -1486,20 +1532,26 @@ impl MemberDaemon {
                 "{by:?} may not set a nickname on {on:?}"
             )));
         }
-        let a = names::sign_name_assertion(
-            &self.wallet,
-            gid,
-            member,
-            names::NameKind::Nick,
-            nick,
-            wall_ms(),
-        )
-        .map_err(DaemonError::Name)?;
+        let at = next_name_at(g, member, names::NameKind::Nick, wall_ms());
+        let a =
+            names::sign_name_assertion(&self.wallet, gid, member, names::NameKind::Nick, nick, at)
+                .map_err(DaemonError::Name)?;
         self.send_name(gid, &a)
     }
 
     /// Send a signed name assertion to the group, then apply it locally and persist.
     fn send_name(&mut self, gid: GroupId, a: &names::NameAssertion) -> Result<(), DaemonError> {
+        // #69 (review of #74): the same future bound as every receiver, less a margin, so this
+        // member never applies (and shows) a name its group refuses.
+        let limit = wall_ms()
+            .saturating_add(names::NAME_MAX_FUTURE_MS)
+            .saturating_sub(names::NAME_SEND_MARGIN_MS);
+        if a.issued_at_ms > limit {
+            let wait_min = (a.issued_at_ms - limit).div_ceil(60_000).max(1);
+            return Err(DaemonError::Name(format!(
+                "a newer name from a clock ahead of this device is in place; try again in {wait_min} min"
+            )));
+        }
         self.send(gid, &names::encode_name_message(a))?;
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
             apply_name(g, a);
@@ -1522,23 +1574,36 @@ impl MemberDaemon {
             return Ok(0);
         }
         let my_role = effective_role(g, me);
-        let now = wall_ms();
+        // #69: a re-send is the same assertion again, with its original issue time, so it never
+        // overrides a newer name the joiner (or anyone) has. A row from before the stamps were
+        // kept re-sends at time 0: it fills an empty row and loses to any stamped one.
+        let at_of = |s: Option<names::NameStamp>| s.map_or(0, |s| s.at);
         let mut out = Vec::new();
         for m in &g.members {
             if m.wallet == me {
                 if let Some(n) = &m.name {
-                    out.push((me, names::NameKind::SelfName, n.clone()));
+                    out.push((
+                        me,
+                        names::NameKind::SelfName,
+                        n.clone(),
+                        at_of(m.name_stamp),
+                    ));
                 }
             }
             if m.nick_by == Some(me) && names::can_nick(my_role, effective_role(g, m.wallet)) {
                 if let Some(n) = &m.nick {
-                    out.push((m.wallet, names::NameKind::Nick, n.clone()));
+                    out.push((
+                        m.wallet,
+                        names::NameKind::Nick,
+                        n.clone(),
+                        at_of(m.nick_stamp),
+                    ));
                 }
             }
         }
         let sent = out.len();
-        for (subject, kind, value) in out {
-            let a = names::sign_name_assertion(&self.wallet, gid, subject, kind, Some(&value), now)
+        for (subject, kind, value, at) in out {
+            let a = names::sign_name_assertion(&self.wallet, gid, subject, kind, Some(&value), at)
                 .map_err(DaemonError::Name)?;
             self.send(gid, &names::encode_name_message(&a))?;
         }

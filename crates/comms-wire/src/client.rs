@@ -112,8 +112,13 @@ impl RelayClient {
         // one, so `connect_async` to a wss:// endpoint would PANIC at TLS setup, before the WebSocket
         // handshake, before SIWE login (the relay never sees a connection). This is what made every
         // wss:// group fail to connect. The provider offers hybrid X25519MLKEM768 first
-        // (crate::tls, L9-WP07). Idempotent.
-        crate::tls::install();
+        // (crate::tls, L9-WP07). Idempotent. A wss:// dial is refused when the process default
+        // (installed by a host app first) does not offer post-quantum key exchange first; a
+        // plaintext ws:// dial uses no TLS, so the policy does not apply to it.
+        let tls = crate::tls::install();
+        if is_wss(url) {
+            tls.map_err(|e| WsError::TlsPolicy(e.to_string()))?;
+        }
         // Fail closed BEFORE dialing if the endpoint is insecure.
         crate::endpoint::enforce_endpoint_policy(url, allow_insecure)
             .map_err(|e| WsError::InsecureEndpoint(e.to_string()))?;
@@ -548,4 +553,12 @@ pub enum WsError {
     Protocol(&'static str),
     #[error("server error: {0}")]
     Server(String),
+    #[error("tls policy: {0}")]
+    TlsPolicy(String),
+}
+
+/// Whether `url` is a `wss://` URL (scheme compared case-insensitively).
+fn is_wss(url: &str) -> bool {
+    url.get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss://"))
 }

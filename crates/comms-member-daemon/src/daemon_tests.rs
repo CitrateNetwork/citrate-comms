@@ -834,3 +834,37 @@ fn poll_ipc_reports_sent_and_received_time() {
     assert_eq!(old.sent_at_ms, None);
     assert_eq!(old.received_at_ms, None);
 }
+
+#[test]
+fn name_stamps_survive_restart() {
+    // #69: the issue time of the applied names is kept, so an older re-send after a restart
+    // cannot override them.
+    let domain = "relay.test";
+    let tmp = tempfile::tempdir().expect("tmp dir");
+    let state_dir = tmp.path().join("state");
+    let wallet = EthWallet::generate();
+    let seed = wallet.secret_bytes();
+    let owner_addr = wallet.address();
+    let bob = EthWallet::generate();
+    let (gid, name_stamp, nick_stamp);
+    {
+        let mut owner =
+            MemberDaemon::new_persistent(wallet, domain, 1000, state_dir.clone(), &seed)
+                .expect("boot 1");
+        gid = owner.create_group("garden").expect("create");
+        onboard_member(&mut owner, domain, gid, &bob);
+        owner.set_name(gid, Some("Maya")).expect("name");
+        owner.set_nick(gid, bob.address(), Some("Gardener")).expect("nick");
+        let g = owner.groups.iter().find(|g| g.id == gid).expect("group");
+        name_stamp = g.members.iter().find(|m| m.wallet == owner_addr).and_then(|m| m.name_stamp);
+        nick_stamp = g.members.iter().find(|m| m.wallet == bob.address()).and_then(|m| m.nick_stamp);
+    }
+    assert!(name_stamp.is_some() && nick_stamp.is_some());
+    let wallet2 = EthWallet::from_secret_key(&seed).expect("re-derive wallet");
+    let owner2 = MemberDaemon::new_persistent(wallet2, domain, 9000, state_dir, &seed)
+        .expect("boot 2 (restart)");
+    let g = owner2.groups.iter().find(|g| g.id == gid).expect("group");
+    assert_eq!(g.members.iter().find(|m| m.wallet == owner_addr).and_then(|m| m.name_stamp), name_stamp);
+    assert_eq!(g.members.iter().find(|m| m.wallet == bob.address()).and_then(|m| m.nick_stamp), nick_stamp);
+    assert_eq!(nick_stamp.map(|s| s.by), Some(owner_addr));
+}
