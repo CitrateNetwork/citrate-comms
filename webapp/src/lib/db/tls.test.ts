@@ -29,6 +29,13 @@ describe("database TLS (production)", () => {
     expect(o.ssl).toEqual({ rejectUnauthorized: true, ca: PEM });
   });
 
+  it("takes a one-line PEM with escaped newlines", () => {
+    const oneLine = PEM.trim().replace(/\n/g, "\\n");
+    expect(oneLine).not.toContain("\n");
+    const o = dbTlsOptions(url(""), { ...PROD, DATABASE_CA_CERT: oneLine });
+    expect(o.ssl).toEqual({ rejectUnauthorized: true, ca: PEM });
+  });
+
   it("refuses a CA that is not a PEM certificate", () => {
     expect(() => dbTlsOptions(url(""), { ...PROD, DATABASE_CA_CERT: "not a cert" })).toThrow(
       /DATABASE_CA_CERT/,

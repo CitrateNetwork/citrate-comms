@@ -7,10 +7,14 @@
  * primary. `prepare: false` is REQUIRED for a transaction-mode pooler (named prepared
  * statements don't survive across pooled transactions). `max: 1` keeps each warm
  * serverless instance to a single upstream connection; the pooler does the real pooling.
+ *
+ * TLS (L9-WP17): `dbTlsOptions` decides it, not the URL. In production the server certificate is
+ * always verified (against DATABASE_CA_CERT, DO's CA), and a URL that turns TLS off is refused.
  */
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import * as schema from "./schema";
+import { dbTlsOptions } from "./tls";
 
 let _db: ReturnType<typeof drizzle<typeof schema>> | null = null;
 
@@ -19,6 +23,7 @@ export function db() {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set");
   const sql = postgres(url, {
+    ...dbTlsOptions(url, process.env),
     prepare: false, // transaction-pooler safe
     max: 1, // serverless: one upstream conn per instance; the DO pooler fans out
     idle_timeout: 20,
