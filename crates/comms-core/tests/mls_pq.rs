@@ -1,0 +1,155 @@
+//! L9-WP09 part 1: the post-quantum MLS ciphersuite next to the classic one.
+//!
+//! The PQ suite is 0x004E, `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519`: an X-Wing
+//! (ML-KEM-768 + X25519) hybrid KEM, AES-256-GCM, SHA-384, Ed25519 signatures. Classic groups
+//! stay on 0x0001 and behave exactly as before. Only these two suites are accepted; every other
+//! suite is refused with an error, never a panic.
+#![cfg(feature = "mls")]
+
+use comms_core::mls::{MlsError, MlsMember};
+use comms_core::mls_suite::{self, Suite};
+
+const ALICE: [u8; 20] = [0xa1; 20];
+const BOB: [u8; 20] = [0xb0; 20];
+
+#[test]
+fn characterize_classic_suite_is_0x0001() {
+    assert_eq!(Suite::Classic.codepoint(), 0x0001);
+    assert_eq!(
+        comms_core::mls::CIPHERSUITE as u16,
+        0x0001,
+        "the default suite of every existing call is unchanged"
+    );
+    let alice = MlsMember::new(&ALICE).unwrap();
+    let g = alice.create_group_owned(ALICE).unwrap();
+    assert_eq!(g.ciphersuite(), 0x0001);
+}
+
+#[test]
+fn pq_suite_is_xwing_with_aes256gcm_and_sha384() {
+    assert_eq!(Suite::Pq.codepoint(), 0x004E);
+    let d = mls_suite::describe(Suite::Pq);
+    assert_eq!(d.kem, "X-Wing (ML-KEM-768 + X25519)");
+    assert_eq!(d.aead, "AES-256-GCM");
+    assert_eq!(d.hash, "SHA-384");
+    assert_eq!(d.signature, "Ed25519");
+}
+
+#[test]
+fn only_the_two_suites_are_accepted() {
+    assert_eq!(mls_suite::from_codepoint(0x0001).unwrap(), Suite::Classic);
+    assert_eq!(mls_suite::from_codepoint(0x004E).unwrap(), Suite::Pq);
+    // X-Wing with ChaCha20 (0x004D), the other classic suites and unknown values are refused.
+    for other in [0x0002u16, 0x0003, 0x004D, 0x004F, 0x0051, 0xF042, 0xFFFF, 0] {
+        match mls_suite::from_codepoint(other) {
+            Err(MlsError::UnsupportedSuite(v)) => assert_eq!(v, other),
+            r => panic!("{other:#06x} must be refused, got {r:?}"),
+        }
+    }
+}
+
+#[test]
+fn pq_flag_is_strict_and_off_by_default() {
+    assert_eq!(mls_suite::pq_mls_enabled(None), Ok(false));
+    assert_eq!(mls_suite::pq_mls_enabled(Some("")), Ok(false));
+    assert_eq!(mls_suite::pq_mls_enabled(Some("0")), Ok(false));
+    assert_eq!(mls_suite::pq_mls_enabled(Some("1")), Ok(true));
+    let e = mls_suite::pq_mls_enabled(Some("yes")).unwrap_err();
+    assert!(e.contains(mls_suite::PQ_MLS_ENV), "{e}");
+}
+
+#[test]
+fn pq_group_create_add_message() {
+    let alice = MlsMember::new(&ALICE).unwrap();
+    let bob = MlsMember::new(&BOB).unwrap();
+    let bob_kp = bob.fresh_key_package_for(Suite::Pq).unwrap();
+    let mut ag = alice.create_group_owned_with(ALICE, Suite::Pq).unwrap();
+    assert_eq!(ag.ciphersuite(), 0x004E);
+    let add = ag.add(&alice, &bob_kp).unwrap();
+    let mut bg = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
+    assert_eq!(bg.ciphersuite(), 0x004E);
+    assert_eq!(bg.owner(), Some(ALICE), "the owner extension works in a PQ group");
+
+    let ct = ag.send(&alice, b"post-quantum hello").unwrap();
+    assert!(
+        !ct.windows(b"post-quantum hello".len())
+            .any(|w| w == b"post-quantum hello"),
+        "the wire bytes never carry the plaintext"
+    );
+    let got = bg.receive(&bob, &ct).unwrap();
+    assert_eq!(got.plaintext, b"post-quantum hello");
+    assert_eq!(got.sender_identity, ALICE.to_vec());
+    let back = bg.send(&bob, b"and back").unwrap();
+    assert_eq!(ag.receive(&alice, &back).unwrap().plaintext, b"and back");
+}
+
+#[test]
+fn a_pq_key_package_is_about_a_kilobyte_larger() {
+    let bob = MlsMember::new(&BOB).unwrap();
+    let classic = bob.fresh_key_package().unwrap();
+    let pq = bob.fresh_key_package_for(Suite::Pq).unwrap();
+    let extra = pq.len() as i64 - classic.len() as i64;
+    assert!(
+        (1000..=1400).contains(&extra),
+        "X-Wing key packages carry the 1,216-byte hybrid key: +{extra} bytes"
+    );
+}
+
+#[test]
+fn pq_keypackage_into_a_classic_group_is_refused_without_panic() {
+    let alice = MlsMember::new(&ALICE).unwrap();
+    let bob = MlsMember::new(&BOB).unwrap();
+    let mut classic = alice.create_group_owned(ALICE).unwrap();
+    let pq_kp = bob.fresh_key_package_for(Suite::Pq).unwrap();
+    assert!(classic.add(&alice, &pq_kp).is_err());
+    // And the other way round.
+    let mut pq = alice.create_group_owned_with(ALICE, Suite::Pq).unwrap();
+    let classic_kp = bob.fresh_key_package().unwrap();
+    assert!(pq.add(&alice, &classic_kp).is_err());
+    // Both groups are still usable afterwards.
+    assert_eq!(classic.epoch(), 0);
+    assert_eq!(pq.epoch(), 0);
+}
+
+#[test]
+fn classic_group_unchanged_with_pq_compiled_in() {
+    let alice = MlsMember::new(&ALICE).unwrap();
+    let bob = MlsMember::new(&BOB).unwrap();
+    let mut ag = alice.create_group_owned(ALICE).unwrap();
+    let add = ag.add(&alice, &bob.fresh_key_package().unwrap()).unwrap();
+    let mut bg = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
+    assert_eq!(bg.ciphersuite(), 0x0001);
+    let ct = ag.send(&alice, b"classic").unwrap();
+    assert_eq!(bg.receive(&bob, &ct).unwrap().plaintext, b"classic");
+}
+
+#[test]
+fn a_pq_group_survives_snapshot_and_restore() {
+    let alice = MlsMember::new(&ALICE).unwrap();
+    let bob = MlsMember::new(&BOB).unwrap();
+    let mut ag = alice.create_group_owned_with(ALICE, Suite::Pq).unwrap();
+    let add = ag
+        .add(&alice, &bob.fresh_key_package_for(Suite::Pq).unwrap())
+        .unwrap();
+    let bg = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
+    let gid = bg.group_id();
+    let snap = bob.snapshot_storage().unwrap();
+    let bob2 = MlsMember::restore(&BOB, &bob.sig_pubkey(), &snap).unwrap();
+    let mut bg2 = bob2.load_group(&gid).unwrap();
+    assert_eq!(bg2.ciphersuite(), 0x004E);
+    let ct = ag.send(&alice, b"after restart").unwrap();
+    assert_eq!(bg2.receive(&bob2, &ct).unwrap().plaintext, b"after restart");
+}
+
+#[test]
+fn a_pq_group_can_be_joined_by_external_commit() {
+    let alice = MlsMember::new(&ALICE).unwrap();
+    let bob = MlsMember::new(&BOB).unwrap();
+    let mut ag = alice.create_group_owned_with(ALICE, Suite::Pq).unwrap();
+    let gi = ag.export_group_info(&alice).unwrap();
+    let (mut bg, commit) = bob.external_commit_join(&gi).unwrap();
+    assert_eq!(bg.ciphersuite(), 0x004E);
+    ag.process_commit(&alice, &commit).unwrap();
+    let ct = bg.send(&bob, b"joined by invite").unwrap();
+    assert_eq!(ag.receive(&alice, &ct).unwrap().plaintext, b"joined by invite");
+}
