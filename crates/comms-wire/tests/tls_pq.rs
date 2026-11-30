@@ -100,7 +100,10 @@ async fn hybrid_is_chosen_when_the_server_offers_both() {
     // TLS 1.3 server that supports it picks it without a retry.
     let got = handshake(
         comms_wire::tls::provider(),
-        vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::X25519MLKEM768],
+        vec![
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::X25519MLKEM768,
+        ],
     )
     .await
     .expect("handshake");
@@ -117,7 +120,10 @@ async fn classical_fallback_still_works() {
     .expect("a classical-only server still works during the transition");
     assert_eq!(got, NamedGroup::X25519);
     assert_eq!(comms_wire::tls::group_label(got), "classical");
-    assert_eq!(comms_wire::tls::group_label(NamedGroup::X25519MLKEM768), "hybrid");
+    assert_eq!(
+        comms_wire::tls::group_label(NamedGroup::X25519MLKEM768),
+        "hybrid"
+    );
 }
 
 #[test]
