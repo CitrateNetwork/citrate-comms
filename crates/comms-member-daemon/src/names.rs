@@ -24,6 +24,44 @@ const NAME_DOMAIN: &[u8] = b"citrate-comms/name-assertion/v1";
 /// The longest name, in characters after NFC.
 pub const NAME_MAX_CHARS: usize = 40;
 
+/// #69: how far past the receiver's clock an assertion's `issued_at_ms` may be. Beyond it the
+/// assertion is refused, so a forged far-future time cannot freeze a name.
+///
+/// The bound is checked against each daemon's own clock. A receiver whose clock runs fast accepts
+/// (and keeps) a stamp a correct clock would refuse, which is acceptable for display names. The
+/// sender applies the same bound, less [`NAME_SEND_MARGIN_MS`], before it sends, so its own row
+/// never shows a value the group refuses because of a stamp it had seen; a sender whose own clock
+/// runs more than the bound fast cannot see that from its clock alone.
+pub const NAME_MAX_FUTURE_MS: u64 = 10 * 60 * 1000;
+
+/// #69 (review of #74): the sender refuses a stamp within this much of [`NAME_MAX_FUTURE_MS`], so
+/// small clock differences between members do not make receivers refuse what the sender applied.
+pub const NAME_SEND_MARGIN_MS: u64 = 30 * 1000;
+
+/// #69: when, and by whom, the name a roster row shows was issued. Names apply in this order
+/// (issue time, then issuer address for a tie), never in arrival order, so every receiver ends
+/// on the same value whatever order the assertions reach it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameStamp {
+    pub at: u64,
+    pub by: WalletAddress,
+}
+
+impl NameStamp {
+    pub fn of(a: &NameAssertion) -> Self {
+        Self {
+            at: a.issued_at_ms,
+            by: a.issuer,
+        }
+    }
+
+    /// True when `self` comes after `current` (none yet: always). Equal stamps are the same
+    /// assertion again (a re-send), which changes nothing.
+    pub fn supersedes(self, current: Option<NameStamp>) -> bool {
+        current.is_none_or(|c| (self.at, self.by) > (c.at, c.by))
+    }
+}
+
 /// What a name assertion sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NameKind {
