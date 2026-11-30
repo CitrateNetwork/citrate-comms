@@ -358,7 +358,8 @@ fn check_name(
 
 /// L4-WP05: record a checked name assertion on its subject's roster row, only when it is newer
 /// than the one applied for that (subject, kind) (#69: issue time, then issuer address). Returns
-/// whether it changed the row.
+/// whether it changed the row. A nickname that lapsed with its issuer's role is not replaced by
+/// an older assertion from someone else; every receiver shows no nickname until a newer one.
 fn apply_name(g: &mut GroupState, a: &names::NameAssertion) -> bool {
     let Some(m) = g.members.iter_mut().find(|m| m.wallet == a.subject) else {
         return false;
@@ -1540,6 +1541,17 @@ impl MemberDaemon {
 
     /// Send a signed name assertion to the group, then apply it locally and persist.
     fn send_name(&mut self, gid: GroupId, a: &names::NameAssertion) -> Result<(), DaemonError> {
+        // #69 (review of #74): the same future bound as every receiver, less a margin, so this
+        // member never applies (and shows) a name its group refuses.
+        let limit = wall_ms()
+            .saturating_add(names::NAME_MAX_FUTURE_MS)
+            .saturating_sub(names::NAME_SEND_MARGIN_MS);
+        if a.issued_at_ms > limit {
+            let wait_min = (a.issued_at_ms - limit).div_ceil(60_000).max(1);
+            return Err(DaemonError::Name(format!(
+                "a newer name from a clock ahead of this device is in place; try again in {wait_min} min"
+            )));
+        }
         self.send(gid, &names::encode_name_message(a))?;
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
             apply_name(g, a);
