@@ -30,6 +30,8 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize as _, Serialize as _};
 
+use crate::mls_suite::{self, Suite};
+
 /// The live transport ciphersuite: X25519 KEM · AES-128-GCM · SHA-256 · Ed25519.
 /// Strongest standard MLS suite over the chain's X25519/Ed25519 curves — fully
 /// **classical**. There is NO post-quantum protection of message content today.
@@ -39,6 +41,10 @@ use tls_codec::{Deserialize as _, Serialize as _};
 /// hybrid MLS suite is roadmap-only (the envelope reserves a `ciphersuite_id` so
 /// groups can migrate epoch-by-epoch when one exists). Do NOT describe the live
 /// transport as post-quantum.
+///
+/// L9-WP09: [`crate::mls_suite`] adds the PQ suite 0x004E for groups created with it
+/// ([`MlsMember::create_group_owned_with`]); this default, and every group created without it,
+/// stays 0x0001. Nothing in the daemon selects the PQ suite yet (flag `CITRATE_COMMS_PQ_MLS`).
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 
 /// GC-2: the private-use (RFC 9420 §17.3, 0xF000..=0xFFFF) group-context extension that
@@ -191,17 +197,23 @@ impl MlsMember {
                     hex::encode(mls_group_id)
                 ))
             })?;
-        Ok(GroupHandle { group })
+        GroupHandle::accepted(group)
     }
 
     /// Build a fresh single-use KeyPackage; private parts are kept in this
     /// member's keystore so it can later join from the Welcome. Returns the
     /// TLS-serialized public KeyPackage to publish to the relay directory.
     pub fn fresh_key_package(&self) -> Result<Vec<u8>, MlsError> {
+        self.fresh_key_package_for(Suite::Classic)
+    }
+
+    /// L9-WP09: [`Self::fresh_key_package`] for `suite`. A KeyPackage joins only groups of its
+    /// own suite, so a member that may be added to PQ groups publishes one of each.
+    pub fn fresh_key_package_for(&self, suite: Suite) -> Result<Vec<u8>, MlsError> {
         let bundle = KeyPackage::builder()
             .leaf_node_capabilities(capabilities())
             .build(
-                CIPHERSUITE,
+                suite.ciphersuite(),
                 &self.provider,
                 &self.signer,
                 self.credential_with_key.clone(),
@@ -247,8 +259,18 @@ impl MlsMember {
     /// owner from the group context, which the key schedule binds, so the role-grant
     /// chain has an anchor no relay can change.
     pub fn create_group_owned(&self, owner: [u8; 20]) -> Result<GroupHandle, MlsError> {
+        self.create_group_owned_with(owner, Suite::Classic)
+    }
+
+    /// L9-WP09: [`Self::create_group_owned`] on `suite`. The suite is fixed for the group's
+    /// life; members join with a KeyPackage of the same suite.
+    pub fn create_group_owned_with(
+        &self,
+        owner: [u8; 20],
+        suite: Suite,
+    ) -> Result<GroupHandle, MlsError> {
         let config = MlsGroupCreateConfig::builder()
-            .ciphersuite(CIPHERSUITE)
+            .ciphersuite(suite.ciphersuite())
             .use_ratchet_tree_extension(true)
             .capabilities(capabilities())
             .with_group_context_extensions(owner_extensions(owner)?)
@@ -292,6 +314,9 @@ impl MlsMember {
                 )))
             }
         };
+        // L9-WP09: refuse another suite before OpenMLS stages anything into the keystore (the
+        // suite here is unverified; the post-join check below reads the verified group).
+        mls_suite::from_ciphersuite(verifiable_group_info.ciphersuite())?;
         // Mirror the create-side config so the joiner's group keeps the ratchet-tree
         // extension (symmetric with the owner) and the same wire-format policy.
         let join_config = MlsGroupJoinConfig::builder()
@@ -328,11 +353,12 @@ impl MlsMember {
             .map_err(|e| MlsError::Group(format!("external commit build: {e:?}")))?
             .finalize(&self.provider)
             .map_err(|e| MlsError::Group(format!("external commit finalize: {e:?}")))?;
+        let handle = GroupHandle::accepted(group)?;
         let commit = bundle
             .into_commit()
             .tls_serialize_detached()
             .map_err(|e| MlsError::Codec(format!("external commit serialize: {e:?}")))?;
-        Ok((GroupHandle { group }, commit))
+        Ok((handle, commit))
     }
 
     /// Join a group from a Welcome + ratchet tree (the onboarding path).
@@ -347,6 +373,8 @@ impl MlsMember {
             MlsMessageBodyIn::Welcome(w) => w,
             other => return Err(MlsError::Group(format!("expected Welcome, got {other:?}"))),
         };
+        // L9-WP09: refuse another suite before OpenMLS stages anything into the keystore.
+        mls_suite::from_ciphersuite(welcome.ciphersuite())?;
         let ratchet_tree = RatchetTreeIn::tls_deserialize_exact(ratchet_tree_bytes)
             .map_err(|e| MlsError::Codec(format!("ratchet tree deser: {e:?}")))?;
         let staged = StagedWelcome::new_from_welcome(
@@ -359,7 +387,7 @@ impl MlsMember {
         let group = staged
             .into_group(&self.provider)
             .map_err(|e| MlsError::Group(format!("into_group: {e:?}")))?;
-        Ok(GroupHandle { group })
+        GroupHandle::accepted(group)
     }
 }
 
@@ -398,6 +426,18 @@ impl GroupHandle {
 
     pub fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
+    }
+
+    /// L9-WP09: the group's ciphersuite codepoint (0x0001 classic, 0x004E PQ).
+    pub fn ciphersuite(&self) -> u16 {
+        self.group.ciphersuite() as u16
+    }
+
+    /// Wrap a joined or loaded group, refusing any suite but the two accepted ones (a Welcome,
+    /// GroupInfo or keystore for another suite is an error, never a usable group).
+    fn accepted(group: MlsGroup) -> Result<Self, MlsError> {
+        mls_suite::from_ciphersuite(group.ciphersuite())?;
+        Ok(GroupHandle { group })
     }
 
     /// **INVITE-S2 (owner).** Export this group's public [`GroupInfo`] so a token-holder
@@ -699,10 +739,14 @@ impl GroupHandle {
 
 /// GC-2: our leaf capabilities, advertising the owner extension type (RFC 9420 requires
 /// every member to support each group-context extension).
+///
+/// L9-WP09: the leaf advertises exactly the two accepted suites, never every suite the
+/// provider compiles in (with the PQ feature on that list includes suites we refuse).
 fn capabilities() -> Capabilities {
+    let suites = mls_suite::ACCEPTED.map(Suite::ciphersuite);
     Capabilities::new(
         None,
-        None,
+        Some(&suites),
         Some(&[ExtensionType::Unknown(OWNER_EXTENSION_TYPE)]),
         None,
         None,
@@ -825,6 +869,9 @@ pub enum MlsError {
     Group(String),
     #[error("keypackage binding rejected: {0}")]
     Binding(String),
+    /// L9-WP09: a ciphersuite other than the two accepted ones (see `mls_suite`).
+    #[error("mls ciphersuite {0:#06x} is not accepted")]
+    UnsupportedSuite(u16),
 }
 
 #[cfg(test)]

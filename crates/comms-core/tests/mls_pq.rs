@@ -68,7 +68,11 @@ fn pq_group_create_add_message() {
     let add = ag.add(&alice, &bob_kp).unwrap();
     let mut bg = bob.join(&add.welcome, &add.ratchet_tree).unwrap();
     assert_eq!(bg.ciphersuite(), 0x004E);
-    assert_eq!(bg.owner(), Some(ALICE), "the owner extension works in a PQ group");
+    assert_eq!(
+        bg.owner(),
+        Some(ALICE),
+        "the owner extension works in a PQ group"
+    );
 
     let ct = ag.send(&alice, b"post-quantum hello").unwrap();
     assert!(
@@ -83,15 +87,23 @@ fn pq_group_create_add_message() {
     assert_eq!(ag.receive(&alice, &back).unwrap().plaintext, b"and back");
 }
 
+/// Message size budget: a PQ KeyPackage carries two X-Wing public keys (the HPKE init key and
+/// the leaf encryption key), 1,216 bytes each instead of 32, so it is 2 x 1,184 bytes larger
+/// plus two longer length prefixes.
 #[test]
-fn a_pq_key_package_is_about_a_kilobyte_larger() {
+fn a_pq_key_package_is_two_xwing_keys_larger() {
     let bob = MlsMember::new(&BOB).unwrap();
     let classic = bob.fresh_key_package().unwrap();
     let pq = bob.fresh_key_package_for(Suite::Pq).unwrap();
     let extra = pq.len() as i64 - classic.len() as i64;
     assert!(
-        (1000..=1400).contains(&extra),
-        "X-Wing key packages carry the 1,216-byte hybrid key: +{extra} bytes"
+        (2368..=2372).contains(&extra),
+        "two X-Wing keys instead of two X25519 keys: +{extra} bytes"
+    );
+    assert!(
+        pq.len() < 4096,
+        "a PQ KeyPackage stays under 4 KiB: {}",
+        pq.len()
     );
 }
 
@@ -151,5 +163,8 @@ fn a_pq_group_can_be_joined_by_external_commit() {
     assert_eq!(bg.ciphersuite(), 0x004E);
     ag.process_commit(&alice, &commit).unwrap();
     let ct = bg.send(&bob, b"joined by invite").unwrap();
-    assert_eq!(ag.receive(&alice, &ct).unwrap().plaintext, b"joined by invite");
+    assert_eq!(
+        ag.receive(&alice, &ct).unwrap().plaintext,
+        b"joined by invite"
+    );
 }
