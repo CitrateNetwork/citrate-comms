@@ -194,3 +194,100 @@ fn set_nick_ipc_reports_refusal() {
     let req = format!("{{\"op\":\"setNick\",\"group\":\"{gid}\",\"member\":\"{stranger}\",\"nick\":\"X\"}}");
     assert!(matches!(ask(&mut reader, &req), Response::Error { .. }));
 }
+
+#[cfg(unix)]
+#[test]
+fn the_peer_uid_decision_fails_closed() {
+    assert!(super::peer_uid_decision(0, 501, 501));
+    assert!(!super::peer_uid_decision(0, 502, 501), "another uid");
+    assert!(!super::peer_uid_decision(-1, 501, 501), "credentials not readable");
+    assert!(!super::peer_uid_decision(0, 0, 501), "root is another uid too");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_same_uid_client_passes_the_peer_check() {
+    let (path, _) = spawn_server("peer-same");
+    let reader = connect_client(&path);
+    // The server's view of this connection is our own uid; this end sees the same process.
+    assert!(super::peer_uid_matches(reader.get_ref()));
+}
+
+/// Env var that turns this test binary into the foreign-uid client of
+/// [`foreign_uid_rejected`]: `<socket path>|<bearer>`.
+#[cfg(unix)]
+const FOREIGN_CLIENT_ENV: &str = "CITRATE_MEMBER_TEST_FOREIGN_CLIENT";
+
+/// Runs only as the child of [`foreign_uid_rejected`]: connect, present the right bearer, print the
+/// server's first line (empty when it closed the connection without answering).
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn foreign_uid_client_child() {
+    let Ok(arg) = std::env::var(FOREIGN_CLIENT_ENV) else {
+        return;
+    };
+    let (path, bearer) = arg.split_once('|').expect("path|bearer");
+    let mut reader = connect_client(Path::new(path));
+    let _ = writeln!(reader.get_mut(), "{{\"type\":\"auth\",\"token\":\"{bearer}\"}}");
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line);
+    println!("FOREIGN-REPLY:{}", line.trim());
+}
+
+/// A process running as another uid that can reach the socket (here the socket is opened up to
+/// 0666 on purpose) and even holds the bearer is closed before any request is read. Needs root to
+/// start the child as another uid; skipped (with a note) otherwise.
+#[cfg(unix)]
+#[test]
+fn foreign_uid_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("foreign_uid_rejected: skipped, needs root to run a client as another uid");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = dir.path().join("member.sock");
+    let bearer = "c".repeat(64);
+    let daemon = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon");
+    let (p, b) = (path.clone(), bearer.clone());
+    std::thread::spawn(move || {
+        let _ = super::serve(daemon, &p, &b);
+    });
+    let start = Instant::now();
+    while !path.exists() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).expect("open up");
+    // The child runs this test binary, copied where another uid may execute it.
+    let exe = dir.path().join("client-bin");
+    std::fs::copy(std::env::current_exe().expect("exe"), &exe).expect("copy exe");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod exe");
+    let run = |uid: u32| {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "server::server_tests::foreign_uid_client_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(dir.path())
+            .env(FOREIGN_CLIENT_ENV, format!("{}|{bearer}", path.display()))
+            .uid(uid)
+            .output()
+            .expect("child");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("FOREIGN-REPLY:"))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("child printed no reply: {stdout}"))
+    };
+    // Control: the same uid with the same bearer is answered "ready".
+    assert_eq!(run(0), r#"{"type":"ready"}"#);
+    // uid 65534 (nobody): closed without a word, not even "unauthorized".
+    assert_eq!(run(65534), "");
+}
