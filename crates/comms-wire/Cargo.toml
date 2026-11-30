@@ -19,10 +19,11 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = "0.3"
-# rustls 0.23 dropped the automatic default CryptoProvider; with both `ring` and `aws-lc-rs`
-# in the tree it can't pick one and PANICS on the first wss:// dial. We install `ring`
-# explicitly (once) before connecting — see client.rs. Pin the provider here.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# rustls 0.23 dropped the automatic default CryptoProvider; with more than one in the tree it
+# can't pick one and PANICS on the first wss:// dial. We install `aws-lc-rs` explicitly (once)
+# before connecting, see src/tls.rs. `prefer-post-quantum` puts the hybrid X25519MLKEM768 group
+# (ML-KEM-768 + X25519) first in its key-exchange list (L9-WP07, federation crypto profile).
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 
 [dev-dependencies]
 tokio = { workspace = true }
