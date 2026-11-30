@@ -28,6 +28,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { list, put, del } from "@vercel/blob";
+// L9-WP17: verified TLS to any non-loopback database (sslmode=require alone is unverified).
+import { scriptTlsOptions } from "../src/lib/db/tls-core.mjs";
 
 const APPLY = process.argv.includes("--apply");
 const LEGACY = process.env.BLOB_LEGACY_READ_WRITE_TOKEN;
@@ -51,7 +53,7 @@ async function initDb() {
   const url = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
   if (!url) return null;
   const { default: postgres } = await import("postgres");
-  return postgres(url, { max: 1, prepare: false, idle_timeout: 10, connect_timeout: 20 });
+  return postgres(url, { ...scriptTlsOptions(url, process.env), max: 1, prepare: false, idle_timeout: 10, connect_timeout: 20 });
 }
 
 async function main() {

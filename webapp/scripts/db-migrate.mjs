@@ -7,6 +7,8 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
+// L9-WP17: verified TLS to any non-loopback database (sslmode=require alone is unverified).
+import { scriptTlsOptions } from "../src/lib/db/tls-core.mjs";
 
 const url = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
 if (!url) {
@@ -14,7 +16,7 @@ if (!url) {
   process.exit(1);
 }
 
-const sql = postgres(url, { max: 1, prepare: false, idle_timeout: 10, connect_timeout: 20 });
+const sql = postgres(url, { ...scriptTlsOptions(url, process.env), max: 1, prepare: false, idle_timeout: 10, connect_timeout: 20 });
 const dbc = drizzle(sql);
 await migrate(dbc, { migrationsFolder: "./src/lib/db/migrations" });
 console.log("migrations applied");
