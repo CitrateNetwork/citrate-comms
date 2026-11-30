@@ -18,7 +18,8 @@ async fn a_classical_host_provider_is_refused_for_wss_and_not_for_loopback_ws() 
     .install_default()
     .expect("first install in this process");
 
-    let err = comms_wire::tls::install().expect_err("comms must not accept a classical-only default");
+    let err =
+        comms_wire::tls::install().expect_err("comms must not accept a classical-only default");
     let msg = err.to_string();
     assert!(msg.contains("post-quantum"), "{msg}");
     assert!(msg.contains(comms_wire::tls::CLASSICAL_ONLY_ENV), "{msg}");
@@ -28,7 +29,9 @@ async fn a_classical_host_provider_is_refused_for_wss_and_not_for_loopback_ws() 
     assert!(matches!(dial, Some(WsError::TlsPolicy(_))), "{dial:?}");
 
     // Plaintext loopback ws:// uses no TLS, so the TLS policy does not apply to it.
-    let dial = RelayClient::connect_insecure("ws://127.0.0.1:1").await.err();
+    let dial = RelayClient::connect_insecure("ws://127.0.0.1:1")
+        .await
+        .err();
     assert!(!matches!(dial, Some(WsError::TlsPolicy(_))), "{dial:?}");
 
     // The diagnostic switch is the one way to accept it, and it is explicit.

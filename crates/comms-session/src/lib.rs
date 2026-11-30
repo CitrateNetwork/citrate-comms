@@ -194,8 +194,8 @@ impl NetSession {
         now: u64,
         allow_insecure: bool,
     ) -> Result<PendingLogin, NetError> {
-        // rustls needs a provider before any wss:// dial: hybrid X25519MLKEM768 first (L9-WP07).
-        comms_wire::tls::install();
+        // RelayClient::connect installs the TLS provider (hybrid X25519MLKEM768 first, L9-WP07)
+        // and refuses a wss:// dial when the process default is not post-quantum first.
         let (client, nonce) = if allow_insecure {
             RelayClient::connect_insecure(url).await
         } else {
