@@ -52,6 +52,11 @@ ciborium = { workspace = true }
 # through idna and slint; only the compiled-data feature, so no new crate enters the build.
 icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 
+# The member socket refuses another local uid (SO_PEERCRED / getpeereid), as citrate-cluster's
+# control socket does. Already in the lockfile through tokio; declared directly, Unix only.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # A scripted fake relay for the link-retire test (a reply that arrives after its timeout).
 tokio-tungstenite = { workspace = true }
