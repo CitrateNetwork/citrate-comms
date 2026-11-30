@@ -148,9 +148,40 @@ fn the_classical_only_switch_is_exact_and_drops_only_pq_groups() {
 }
 
 #[test]
+fn the_provider_is_tls13_only() {
+    for classical in [false, true] {
+        let p = comms_wire::tls::provider_for(classical);
+        assert!(!p.cipher_suites.is_empty());
+        assert!(p
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
+    }
+}
+
+#[test]
+fn check_provider_wants_a_pq_group_first_unless_the_switch_is_set() {
+    let ours = comms_wire::tls::provider_for(false);
+    assert!(comms_wire::tls::check_provider(&ours, false).is_ok());
+    let classical = comms_wire::tls::provider_for(true);
+    let err = comms_wire::tls::check_provider(&classical, false).unwrap_err();
+    assert!(err.to_string().contains("post-quantum"), "{err}");
+    assert!(comms_wire::tls::check_provider(&classical, true).is_ok());
+    // PQ offered but not first still counts as classical-first: the server would pick X25519.
+    let pq_last = CryptoProvider {
+        kx_groups: vec![
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::X25519MLKEM768,
+        ],
+        ..aws_lc_rs::default_provider()
+    };
+    assert!(comms_wire::tls::check_provider(&pq_last, false).is_err());
+}
+
+#[test]
 fn install_makes_it_the_process_default() {
-    comms_wire::tls::install();
-    comms_wire::tls::install(); // idempotent
+    comms_wire::tls::install().expect("ours is post-quantum first");
+    comms_wire::tls::install().expect("idempotent");
     let d = CryptoProvider::get_default().expect("a process default after install");
     assert_eq!(d.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
 }
