@@ -94,7 +94,7 @@ site block in `/etc/caddy/Caddyfile` by hand, then:
 ```bash
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && systemctl reload caddy
 ```
-Verify from a laptop with OpenSSL 3.5+ (all four checks must PASS):
+Verify from a laptop with OpenSSL 3.5+ (all five checks must PASS):
 ```bash
 deploy/tests/tls_probe.sh comms.<yourdomain>
 ```
