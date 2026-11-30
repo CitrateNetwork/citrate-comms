@@ -1,0 +1,53 @@
+name: deploy-tls
+
+# L9-WP08 (federation crypto profile P-TLS): the relay's committed Caddyfile serves TLS 1.3 only
+# with hybrid X25519MLKEM768 first. deploy/tests/caddy_tls_ci.sh starts the pinned Caddy with that
+# file on loopback and deploy/tests/tls_probe.sh probes it with OpenSSL 3.5+ (the first OpenSSL
+# with X25519MLKEM768; Ubuntu 24.04 ships 3.0, so the probe runs in a digest-pinned Alpine 3.22).
+# Production deploys stay with the owner; this proves the config before one.
+
+on:
+  pull_request:
+    paths: ["deploy/**", ".github/workflows/deploy-tls.yml"]
+  push:
+    branches: [main]
+    paths: ["deploy/**", ".github/workflows/deploy-tls.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-tls-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  relay-tls-probe:
+    name: relay TLS probe (Caddyfile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Caddy (version + checksum pinned)
+        env:
+          CADDY_VERSION: 2.11.9
+          CADDY_SHA512: 0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+        run: |
+          set -euo pipefail
+          tarball="caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/${tarball}"
+          echo "${CADDY_SHA512}  $RUNNER_TEMP/${tarball}" | sha512sum -c -
+          mkdir -p "$RUNNER_TEMP/caddy"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/caddy" caddy
+
+      - name: Probe the committed Caddyfile
+        env:
+          ALPINE: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/w:ro" -v "$RUNNER_TEMP/caddy:/opt/caddy:ro" -w /w "$ALPINE" \
+            sh -c 'apk add --no-cache bash openssl >/dev/null && openssl version && CADDY=/opt/caddy/caddy bash deploy/tests/caddy_tls_ci.sh'
