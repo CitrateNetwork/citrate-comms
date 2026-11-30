@@ -550,3 +550,39 @@ fn resend_carries_the_original_issue_time() {
     assert_eq!(row(&ben, gid, b).name.as_deref(), Some("Ravi"));
     assert_eq!(stamp_of(&ben), Some(original), "a re-send is the same assertion, not a newer one");
 }
+
+#[test]
+fn a_sender_never_shows_a_name_its_group_refuses() {
+    // Review of #74: the send side applies the same future bound, so the sender's own row and
+    // every receiver's row agree. Carol (an admin, clock ahead inside the window) nicks bob near
+    // the edge of the bound; the owner's own next nickname would land past it, so it is refused
+    // locally with a plain reason and nothing is sent.
+    let (mut owner, mut bob, mut carol, gid, _) = trio();
+    let (b, c) = (bob.owner(), carol.owner());
+    owner.grant_role(gid, c, Role::Admin, None).expect("carol admin");
+    settle(&mut [&mut bob, &mut carol], gid);
+    let edge = wall_ms() + NAME_MAX_FUTURE_MS - NAME_SEND_MARGIN_MS / 2;
+    let a = sign_name_assertion(&carol.wallet, gid, b, NameKind::Nick, Some("Edge"), edge)
+        .expect("signature");
+    carol.send(gid, &encode_name_message(&a)).expect("send");
+    settle(&mut [&mut owner, &mut bob], gid);
+    assert_eq!(row(&owner, gid, b).nick.as_deref(), Some("Edge"));
+    let err = owner.set_nick(gid, b, Some("Gardener")).expect_err("past the bound");
+    assert!(err.to_string().contains("try again in"), "{err}");
+    settle(&mut [&mut bob, &mut carol], gid);
+    for d in [&owner, &bob, &carol] {
+        assert_eq!(row(d, gid, b).nick.as_deref(), Some("Edge"), "sender and receivers agree");
+    }
+    // A crafted over-bound assertion through the sender's own path is refused the same way.
+    let far = sign_name_assertion(
+        &bob.wallet,
+        gid,
+        b,
+        NameKind::SelfName,
+        Some("Forever"),
+        wall_ms() + NAME_MAX_FUTURE_MS + 60_000,
+    )
+    .expect("signature");
+    assert!(bob.send_name(gid, &far).is_err());
+    assert_eq!(row(&bob, gid, b).name, None, "nothing applied on the sender");
+}
