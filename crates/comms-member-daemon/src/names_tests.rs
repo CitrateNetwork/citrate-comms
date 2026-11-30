@@ -570,9 +570,11 @@ fn a_sender_never_shows_a_name_its_group_refuses() {
     let err = owner.set_nick(gid, b, Some("Gardener")).expect_err("past the bound");
     assert!(err.to_string().contains("try again in"), "{err}");
     settle(&mut [&mut bob, &mut carol], gid);
-    for d in [&owner, &bob, &carol] {
+    // Carol sent hers raw (as a fast-clock daemon would), so only the owner and bob hold it.
+    for d in [&owner, &bob] {
         assert_eq!(row(d, gid, b).nick.as_deref(), Some("Edge"), "sender and receivers agree");
     }
+    assert_eq!(row(&carol, gid, b).nick, None, "nothing from the owner reached carol");
     // A crafted over-bound assertion through the sender's own path is refused the same way.
     let far = sign_name_assertion(
         &bob.wallet,
