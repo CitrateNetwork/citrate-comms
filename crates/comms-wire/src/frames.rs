@@ -26,6 +26,11 @@ pub enum ClientFrame {
     PublishKeyPackage(KeyPackagePublication),
     TakeKeyPackage {
         wallet: WalletAddress,
+        /// L9-WP09: the ciphersuite the package must be for (`Some(0x004E)` for a PQ group).
+        /// `None` is a classic take; it is left off the wire, so the frame is the same bytes
+        /// as before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suite: Option<u16>,
     },
     RegisterGroup {
         group_id: GroupId,

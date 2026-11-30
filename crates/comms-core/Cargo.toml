@@ -24,7 +24,20 @@ description = "citrate-comms domain library — MLS engine, SIWE→MLS identity 
 # paths use `-p comms-relay`, and `deploy/bootstrap-droplet.sh` now verifies the built
 # binary before installing it, rather than trusting the invocation.
 default = ["mls", "store"]
-mls = ["dep:openmls", "dep:openmls_rust_crypto", "dep:openmls_traits", "dep:openmls_basic_credential", "dep:tls_codec"]
+# L9-WP09: `draft-ietf-mls-pq-ciphersuites` compiles the PQ suite 0x004E (X-Wing KEM,
+# AES-256-GCM, SHA-384) into the same RustCrypto provider; `mls_suite` accepts only it and
+# 0x0001. Nothing changes for classic groups.
+mls = [
+    "dep:openmls",
+    "dep:openmls_rust_crypto",
+    "dep:openmls_traits",
+    "dep:openmls_basic_credential",
+    "dep:tls_codec",
+    "openmls/draft-ietf-mls-pq-ciphersuites",
+    "openmls_rust_crypto/draft-ietf-mls-pq-ciphersuites",
+    "openmls_traits/draft-ietf-mls-pq-ciphersuites",
+    "openmls_basic_credential/draft-ietf-mls-pq-ciphersuites",
+]
 # `store` gates the RocksDB + AES-256-GCM-SIV persistence layer (used by the relay).
 store = ["dep:rocksdb", "dep:aes-gcm-siv", "dep:getrandom"]
 
