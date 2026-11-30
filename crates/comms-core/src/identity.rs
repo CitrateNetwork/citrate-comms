@@ -12,9 +12,15 @@
 //!
 //! `identity` holds NO MLS secrets and is compiled into the relay too: every function
 //! here is public-key verification or client-side signing — the relay only verifies.
+//!
+//! Client-side signing ([`EthWallet`]) runs on libsecp256k1 (the `secp256k1` bindings):
+//! every operation that takes the secret key as input (public-key derivation, RFC 6979
+//! recoverable ECDSA) happens there, on a context blinded with OS randomness. k256 is used
+//! only for verification and recovery, which take public inputs. The output is the same
+//! RFC 6979, low-S signature k256 produced, byte for byte.
 
 use comms_proto::{KeyPackagePublication, WalletAddress, CITRATE_CHAIN_ID};
-use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
+use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use std::collections::HashMap;
@@ -241,33 +247,74 @@ fn recover_address(
 
 // ───────────────────────────── client-side wallet ─────────────────────────────
 
+thread_local! {
+    /// One libsecp256k1 context per thread, blinded once with OS randomness (blinding
+    /// changes no output, only the side-channel profile of the scalar multiplication).
+    static SECP: secp256k1::Secp256k1<secp256k1::All> = {
+        use rand_core::RngCore;
+        let mut ctx = secp256k1::Secp256k1::new();
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand_core::OsRng.fill_bytes(&mut seed[..]);
+        ctx.seeded_randomize(&seed);
+        ctx
+    };
+}
+
+/// A 32-byte digest, signed as-is (the `ThirtyTwoByteHash` route makes the
+/// `Message` conversion infallible: there is no length to check).
+struct Prehash([u8; 32]);
+
+impl secp256k1::ThirtyTwoByteHash for Prehash {
+    fn into_32(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+fn address_from_secret(secret: &secp256k1::SecretKey) -> WalletAddress {
+    let point = SECP.with(|ctx| secp256k1::PublicKey::from_secret_key(ctx, secret));
+    let uncompressed = point.serialize_uncompressed(); // 0x04 || X(32) || Y(32)
+    let hash = keccak256(&uncompressed[1..]); // hash X||Y
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&hash[12..]);
+    WalletAddress(addr)
+}
+
 /// A secp256k1 wallet — used by clients (and tests) to produce the SIWE signature
 /// and the binding attestation. The relay never holds one; it only verifies.
+///
+/// The secret scalar is erased when the wallet drops (`SecretKey::non_secure_erase`,
+/// a volatile overwrite); `secp256k1::SecretKey` is `Copy`, so it never leaves this type.
 pub struct EthWallet {
-    signing_key: SigningKey,
+    secret: secp256k1::SecretKey,
     address: WalletAddress,
+}
+
+impl Drop for EthWallet {
+    fn drop(&mut self) {
+        self.secret.non_secure_erase();
+    }
 }
 
 impl EthWallet {
     /// Generate a fresh random wallet.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::random(&mut rand_core::OsRng);
-        let address = address_from_verifying_key(signing_key.verifying_key());
-        Self {
-            signing_key,
-            address,
+        use rand_core::RngCore;
+        loop {
+            let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+            rand_core::OsRng.fill_bytes(&mut bytes[..]);
+            if let Ok(wallet) = Self::from_secret_key(&bytes) {
+                return wallet;
+            }
         }
     }
 
     /// Restore a wallet from its 32-byte secp256k1 secret (e.g. unsealed from the OS
-    /// keyring), giving a stable identity across restarts.
+    /// keyring), giving a stable identity across restarts. Rejects 0 and values >= n
+    /// (the range check runs in libsecp256k1).
     pub fn from_secret_key(secret: &[u8; 32]) -> Result<Self, IdentityError> {
-        let signing_key = SigningKey::from_slice(secret).map_err(|_| IdentityError::BadKey)?;
-        let address = address_from_verifying_key(signing_key.verifying_key());
-        Ok(Self {
-            signing_key,
-            address,
-        })
+        let secret = secp256k1::SecretKey::from_slice(secret).map_err(|_| IdentityError::BadKey)?;
+        let address = address_from_secret(&secret);
+        Ok(Self { secret, address })
     }
 
     /// Export the 32-byte secret for sealing in the OS keyring. Handle with care.
@@ -275,9 +322,7 @@ impl EthWallet {
     /// Returned inside [`Zeroizing`](zeroize::Zeroizing) so the caller's copy is wiped
     /// from memory on drop rather than left resident (CM2-B-A009).
     pub fn secret_bytes(&self) -> zeroize::Zeroizing<[u8; 32]> {
-        let mut out = zeroize::Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(&self.signing_key.to_bytes());
-        out
+        zeroize::Zeroizing::new(self.secret.secret_bytes())
     }
 
     pub fn address(&self) -> WalletAddress {
@@ -285,14 +330,15 @@ impl EthWallet {
     }
 
     fn sign_digest(&self, digest: &[u8; 32]) -> [u8; 65] {
-        // k256 produces low-S normalized recoverable signatures.
-        let (sig, rec_id): (Signature, RecoveryId) = self
-            .signing_key
-            .sign_prehash_recoverable(digest)
-            .expect("prehash sign");
+        // libsecp256k1: RFC 6979 nonce, low-S normalized, recoverable.
+        let msg = secp256k1::Message::from(Prehash(*digest));
+        let sig = SECP.with(|ctx| ctx.sign_ecdsa_recoverable(&msg, &self.secret));
+        let (rec_id, compact) = sig.serialize_compact();
         let mut out = [0u8; 65];
-        out[..64].copy_from_slice(&sig.to_bytes());
-        out[64] = rec_id.to_byte();
+        out[..64].copy_from_slice(&compact);
+        // A recovery id is 0..=3 (2 and 3 only when r overflowed the group order, which
+        // has probability ~2^-127), so the byte conversion cannot fail.
+        out[64] = u8::try_from(rec_id.to_i32()).unwrap_or_default();
         out
     }
 
@@ -581,5 +627,88 @@ mod tests {
             verify_binding_attestation(&spoof).unwrap_err(),
             IdentityError::AddressMismatch
         );
+    }
+
+    // ── libsecp256k1 signer: byte-for-byte equivalence with k256, zeroization ──
+
+    fn k256_oracle(w: &EthWallet) -> k256::ecdsa::SigningKey {
+        k256::ecdsa::SigningKey::from_slice(&w.secret_bytes()[..]).expect("same scalar")
+    }
+
+    #[test]
+    fn signatures_match_k256_byte_for_byte() {
+        for i in 0u32..256 {
+            let w = EthWallet::generate();
+            let digest = keccak256(format!("comms equivalence {i}").as_bytes());
+            let ours = w.sign_digest(&digest);
+            let (sig, rec): (Signature, RecoveryId) = k256_oracle(&w)
+                .sign_prehash_recoverable(&digest)
+                .expect("k256 sign");
+            assert_eq!(&ours[..64], &sig.to_bytes()[..], "r||s differs at {i}");
+            assert_eq!(ours[64], rec.to_byte(), "recovery id differs at {i}");
+        }
+    }
+
+    #[test]
+    fn address_matches_k256_derivation() {
+        for _ in 0..64 {
+            let w = EthWallet::generate();
+            assert_eq!(
+                w.address(),
+                address_from_verifying_key(k256_oracle(&w).verifying_key())
+            );
+        }
+    }
+
+    #[test]
+    fn from_secret_key_round_trips_and_rejects_bad_scalars() {
+        let w = EthWallet::generate();
+        let back = EthWallet::from_secret_key(&w.secret_bytes()).expect("restore");
+        assert_eq!(back.address(), w.address());
+        assert!(matches!(
+            EthWallet::from_secret_key(&[0u8; 32]),
+            Err(IdentityError::BadKey)
+        ));
+        assert!(matches!(
+            EthWallet::from_secret_key(&[0xffu8; 32]),
+            Err(IdentityError::BadKey)
+        ));
+    }
+
+    #[test]
+    fn known_key_signs_the_eip155_example_digest() {
+        // EIP-155 example key 0x46..46 over its published signing hash: r, s, v=0.
+        let w = EthWallet::from_secret_key(&[0x46u8; 32]).expect("key");
+        let mut digest = [0u8; 32];
+        hex::decode_to_slice(
+            "daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53",
+            &mut digest,
+        )
+        .expect("hex");
+        let sig = w.sign_digest(&digest);
+        assert_eq!(
+            hex::encode(&sig[..32]),
+            "28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276"
+        );
+        assert_eq!(
+            hex::encode(&sig[32..64]),
+            "67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
+        );
+        assert_eq!(sig[64], 0);
+        assert_eq!(
+            hex::encode(w.address().0),
+            "9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f"
+        );
+    }
+
+    #[test]
+    fn drop_erases_the_secret() {
+        // The crate forbids `unsafe`, so the destructor is checked in two safe halves: the
+        // wallet has drop glue (its `Drop` runs), and the erase that `Drop` calls really
+        // overwrites the scalar.
+        assert!(std::mem::needs_drop::<EthWallet>());
+        let mut sk = secp256k1::SecretKey::from_slice(&[0x42u8; 32]).expect("key");
+        sk.non_secure_erase();
+        assert_ne!(sk.secret_bytes(), [0x42u8; 32], "secret must be erased");
     }
 }

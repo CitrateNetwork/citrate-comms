@@ -40,6 +40,10 @@ hex = "0.4"
 # secp256k1 ECDSA + public-key recovery for the SIWE handshake and the wallet
 # binding attestation (the wallet identity is an Ethereum key).
 k256 = { version = "0.13", features = ["ecdsa"] }
+# Client-side signing (`EthWallet`) runs on libsecp256k1: every secret-key operation
+# (public-key derivation, RFC 6979 recoverable ECDSA). k256 above is verification and
+# recovery only (public inputs). 0.27 matches citrate-wallet-core's line.
+secp256k1 = { version = "0.27", default-features = false, features = ["std", "recovery"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 # MLS engine (feature-gated).
