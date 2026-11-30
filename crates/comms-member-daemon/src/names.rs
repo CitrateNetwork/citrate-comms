@@ -48,7 +48,7 @@ impl NameStamp {
     /// True when `self` comes after `current` (none yet: always). Equal stamps are the same
     /// assertion again (a re-send), which changes nothing.
     pub fn supersedes(self, current: Option<NameStamp>) -> bool {
-        current.map_or(true, |c| (self.at, self.by) > (c.at, c.by))
+        current.is_none_or(|c| (self.at, self.by) > (c.at, c.by))
     }
 }
 
