@@ -29,6 +29,7 @@
 pub mod client;
 pub mod endpoint;
 pub mod frames;
+pub mod tls;
 
 pub use client::{NotifyPush, RelayClient, WsError};
 pub use endpoint::{classify_endpoint, enforce_endpoint_policy, EndpointClass, EndpointError};
