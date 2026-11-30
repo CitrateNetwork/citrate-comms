@@ -14,6 +14,7 @@
 pub mod audit;
 pub mod domain;
 pub mod identity;
+pub mod kp_header;
 pub mod rbac;
 
 #[cfg(feature = "store")]

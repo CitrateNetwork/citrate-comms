@@ -103,8 +103,11 @@ async fn create_channel_refuses_a_keypackage_the_relay_substituted() {
 
     // Alice talks through a relay that serves Carol's package when Bob's is asked for.
     let swap: Rewrite = Arc::new(move |f| match f {
-        ClientFrame::TakeKeyPackage { wallet } if wallet == bob_addr => {
-            ClientFrame::TakeKeyPackage { wallet: carol_addr }
+        ClientFrame::TakeKeyPackage { wallet, suite } if wallet == bob_addr => {
+            ClientFrame::TakeKeyPackage {
+                wallet: carol_addr,
+                suite,
+            }
         }
         other => other,
     });

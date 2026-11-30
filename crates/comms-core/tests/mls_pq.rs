@@ -168,3 +168,13 @@ fn a_pq_group_can_be_joined_by_external_commit() {
         b"joined by invite"
     );
 }
+
+#[test]
+fn a_real_key_package_header_names_its_suite() {
+    let bob = MlsMember::new(&BOB).unwrap();
+    let classic = bob.fresh_key_package().unwrap();
+    let pq = bob.fresh_key_package_for(Suite::Pq).unwrap();
+    assert_eq!(comms_core::kp_header::suite_of(&classic), Some(0x0001));
+    assert_eq!(comms_core::kp_header::suite_of(&pq), Some(0x004E));
+    assert_eq!(comms_core::kp_header::PQ_SUITE, Suite::Pq.codepoint());
+}

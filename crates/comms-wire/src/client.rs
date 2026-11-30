@@ -295,7 +295,20 @@ impl RelayClient {
         &self,
         wallet: WalletAddress,
     ) -> Result<Option<KeyPackagePublication>, WsError> {
-        match self.request(ClientFrame::TakeKeyPackage { wallet }).await? {
+        self.take_key_package_for(wallet, None).await
+    }
+
+    /// L9-WP09: take a KeyPackage of `suite` (`None`: classic). An older relay ignores the
+    /// suite and returns a classic package, which OpenMLS then refuses for a PQ group.
+    pub async fn take_key_package_for(
+        &self,
+        wallet: WalletAddress,
+        suite: Option<u16>,
+    ) -> Result<Option<KeyPackagePublication>, WsError> {
+        match self
+            .request(ClientFrame::TakeKeyPackage { wallet, suite })
+            .await?
+        {
             ServerFrame::KeyPackage(kp) => Ok(kp),
             ServerFrame::Error { message } => Err(WsError::Server(message)),
             _ => Err(WsError::Protocol("expected KeyPackage")),
