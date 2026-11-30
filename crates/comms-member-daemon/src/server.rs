@@ -2,7 +2,8 @@
 //! consumer is the local citrate-core client), so no async runtime is needed. The transport is a
 //! cross-platform local socket ([`interprocess`]): a Unix-domain socket on Unix, a named pipe on
 //! Windows. On connect the client presents the bearer (constant-time compared) before any request is
-//! served; on Unix the socket file is created `0600`. JSON-per-line framing mirrors
+//! served; on Unix the socket file is created `0600` and a connection from another uid is closed
+//! before it is read. JSON-per-line framing mirrors
 //! `comms-agent-bridge::socket`.
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -144,6 +145,11 @@ pub fn serve(mut daemon: MemberDaemon, socket_path: &Path, bearer: &str) -> std:
 /// strictly half-duplex (request in, response out), we buffer reads through a [`BufReader`] and
 /// write through its `get_mut()` — byte-identical framing to the previous `UnixStream` split.
 fn handle_conn(daemon: &mut MemberDaemon, stream: Stream, bearer: &str) -> std::io::Result<()> {
+    // Another local user's process is closed before anything it sent is read. Defence in depth:
+    // the socket is 0600 and the bearer stays the authorization gate.
+    if !peer_uid_matches(&stream) {
+        return Ok(());
+    }
     let mut reader = BufReader::new(stream);
 
     // --- bearer handshake ---
@@ -189,6 +195,68 @@ fn handle_conn(daemon: &mut MemberDaemon, stream: Stream, bearer: &str) -> std::
         writeln!(reader.get_mut(), "{out}")?;
     }
     Ok(())
+}
+
+/// The raw fd of an [`interprocess`] local-socket [`Stream`] on Unix (its only variant there).
+#[cfg(unix)]
+fn raw_fd(stream: &Stream) -> std::os::unix::io::RawFd {
+    use std::os::unix::io::{AsFd, AsRawFd};
+    match stream {
+        Stream::UdSocket(s) => s.as_fd().as_raw_fd(),
+    }
+}
+
+/// Whether the connecting process runs as this daemon's effective uid. Credentials that cannot be
+/// read refuse the connection (fail closed). Linux reads `SO_PEERCRED`; other unixes `getpeereid`.
+/// The same check as citrate-cluster's control socket.
+#[cfg(target_os = "linux")]
+fn peer_uid_matches(stream: &Stream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid for writes of the sizes given; the fd is borrowed from a
+    // live stream for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            raw_fd(stream),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    let ok_len = len as usize == std::mem::size_of::<libc::ucred>();
+    // SAFETY: geteuid has no preconditions.
+    peer_uid_decision(if ok_len { rc } else { -1 }, cred.uid, unsafe {
+        libc::geteuid()
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn peer_uid_matches(stream: &Stream) -> bool {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: both out-pointers are valid; the fd is borrowed from a live stream.
+    let rc = unsafe { libc::getpeereid(raw_fd(stream), &mut uid, &mut gid) };
+    // SAFETY: geteuid has no preconditions.
+    peer_uid_decision(rc, uid, unsafe { libc::geteuid() })
+}
+
+/// The peer check as a pure decision over the credential call's return code, the peer's uid and
+/// this process's effective uid.
+#[cfg(unix)]
+fn peer_uid_decision(rc: libc::c_int, peer_uid: libc::uid_t, euid: libc::uid_t) -> bool {
+    rc == 0 && peer_uid == euid
+}
+
+/// Windows: the named pipe's default ACL already limits it to the creating user; the bearer stays
+/// the gate.
+#[cfg(not(unix))]
+fn peer_uid_matches(_stream: &Stream) -> bool {
+    true
 }
 
 #[cfg(unix)]
