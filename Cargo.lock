@@ -132,6 +132,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -146,6 +147,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1040,6 +1042,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "citrate-pqc"
+version = "0.1.0"
+source = "git+https://github.com/CitrateNetwork/citrate-pqc?rev=2091bc9a2043cb6ac51d7e7778c80ccb221105b4#2091bc9a2043cb6ac51d7e7778c80ccb221105b4"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "curve25519-dalek 5.1.0",
+ "ghash",
+ "hkdf 0.12.4",
+ "libcrux-ml-kem",
+ "libcrux-sha3",
+ "polyval",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "subtle",
+ "x25519-dalek 3.0.0",
+ "zeroize",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1180,6 +1202,7 @@ dependencies = [
  "aes-gcm-siv",
  "blake3",
  "ciborium",
+ "citrate-pqc",
  "comms-core",
  "comms-proto",
  "comms-relay",
@@ -1187,6 +1210,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hex",
+ "hkdf 0.12.4",
  "icu_normalizer",
  "interprocess",
  "libc",
@@ -1606,6 +1630,7 @@ dependencies = [
  "fiat-crypto 0.3.0",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2396,6 +2421,7 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -5255,6 +5281,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -8512,6 +8539,7 @@ checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
  "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]

@@ -48,6 +48,12 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 # long-lived per-CF key a random-nonce GCM collision (birthday-bound ~2^32 writes)
 # would leak keystream+GHASH; AES-256-GCM-SIV degrades only to revealing equality.
 aes-gcm-siv = "0.11"
+# L9-WP12 part 2: CPS-1 (HKDF-SHA-256 + AES-256-GCM, citrate-pqc `sym`) for the member daemon's
+# state at rest. Same revision as the relay store's adoption (L9-WP11); kem, envelope, sym and
+# channel are always on, `sig`/`sign`/`hazmat` stay off. Rule 12: [[drift]] row in
+# citrate-federation manifest.toml (consumer citrate-comms, file Cargo.toml).
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "2091bc9a2043cb6ac51d7e7778c80ccb221105b4", default-features = false }
+hkdf = "0.12"
 sha2 = "0.10"
 sha3 = "0.10"
 blake3 = "1.5"

@@ -46,6 +46,11 @@ zeroize = { workspace = true }
 # `getrandom` supplies the per-write nonce. Both are pure Rust.
 aes-gcm-siv = { workspace = true }
 getrandom = { workspace = true }
+# L9-WP12 part 2: new state files are CPS-1 (HKDF-SHA-256 + AES-256-GCM, NIST-approved), under a
+# key derived from the seed with HKDF-SHA-256. Pure Rust (aes-gcm, hkdf, sha2; libcrux for the
+# crate's KEM half), so the Windows cross-compile stays. The GCM-SIV/BLAKE3 v1 files still open.
+citrate-pqc = { workspace = true }
+hkdf = { workspace = true }
 # CBOR for the (encrypted) group-registry snapshot record.
 ciborium = { workspace = true }
 # L4-WP05: NFC for member names (pure Rust, ICU4X). Already in the lockfile at this version
