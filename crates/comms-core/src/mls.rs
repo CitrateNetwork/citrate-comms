@@ -31,6 +31,11 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::mls_suite::{self, Suite};
+use crate::pq_sig::{self, Label, PqSigError, PqSigner, MLDSA65_PK_LEN, PQ_SIG_EXTENSION_TYPE};
+
+/// Where a member's ML-DSA-65 seed lives in its own provider keystore, so the existing encrypted
+/// keystore snapshot carries it across restarts (same at-rest protection as every MLS secret).
+const PQ_SEED_STORAGE_KEY: &[u8] = b"citrate-comms/pq-sig-seed/v1";
 
 /// The live transport ciphersuite: X25519 KEM · AES-128-GCM · SHA-256 · Ed25519.
 /// Strongest standard MLS suite over the chain's X25519/Ed25519 curves — fully
@@ -60,6 +65,8 @@ pub struct MlsMember {
     provider: OpenMlsRustCrypto,
     signer: SignatureKeyPair,
     credential_with_key: CredentialWithKey,
+    /// Owner decision round 4: the member's ML-DSA-65 key ([`crate::pq_sig`]).
+    pq: PqSigner,
 }
 
 /// What `add` produces: the messages the relay must route (opaque to it).
@@ -96,11 +103,29 @@ impl MlsMember {
             credential: credential.into(),
             signature_key: signer.public().into(),
         };
+        let pq = PqSigner::generate().map_err(pq_err)?;
+        store_pq_seed(&provider, &pq)?;
         Ok(Self {
             provider,
             signer,
             credential_with_key,
+            pq,
         })
+    }
+
+    /// Owner decision round 4: this member's ML-DSA-65 verification key (the one its leaf nodes
+    /// carry in [`PQ_SIG_EXTENSION_TYPE`]).
+    pub fn pq_public_key(&self) -> Result<Vec<u8>, MlsError> {
+        self.pq.public_key().map_err(pq_err)
+    }
+
+    /// The leaf-node extensions every leaf of this member carries: its ML-DSA-65 key.
+    fn pq_leaf_extensions(&self) -> Result<Extensions<LeafNode>, MlsError> {
+        Extensions::single(Extension::Unknown(
+            PQ_SIG_EXTENSION_TYPE,
+            UnknownExtension(self.pq_public_key()?),
+        ))
+        .map_err(|e| MlsError::Crypto(format!("pq leaf extension: {e:?}")))
     }
 
     /// The MLS signature public key — bound to the wallet by the attestation.
@@ -175,10 +200,29 @@ impl MlsMember {
             credential: credential.into(),
             signature_key: signer.public().into(),
         };
+        // Owner decision round 4: the ML-DSA seed comes back from the same keystore. A snapshot
+        // from before it existed gets a fresh key: such a member has no PQ-signed leaf yet, and
+        // its pre-existing PQ groups (if any) must move (their leaves cannot verify).
+        let stored = provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| MlsError::Crypto("keystore lock poisoned".into()))?
+            .get(PQ_SEED_STORAGE_KEY)
+            .map(|v| zeroize::Zeroizing::new(v.clone()));
+        let pq = match stored {
+            Some(seed) => PqSigner::from_seed(&seed).map_err(pq_err)?,
+            None => {
+                let pq = PqSigner::generate().map_err(pq_err)?;
+                store_pq_seed(&provider, &pq)?;
+                pq
+            }
+        };
         Ok(Self {
             provider,
             signer,
             credential_with_key,
+            pq,
         })
     }
 
@@ -212,6 +256,7 @@ impl MlsMember {
     pub fn fresh_key_package_for(&self, suite: Suite) -> Result<Vec<u8>, MlsError> {
         let bundle = KeyPackage::builder()
             .leaf_node_capabilities(capabilities())
+            .leaf_node_extensions(self.pq_leaf_extensions()?)
             .build(
                 suite.ciphersuite(),
                 &self.provider,
@@ -219,10 +264,17 @@ impl MlsMember {
                 self.credential_with_key.clone(),
             )
             .map_err(|e| MlsError::Crypto(format!("key package build: {e:?}")))?;
-        bundle
+        let kp = bundle
             .key_package()
             .tls_serialize_detached()
-            .map_err(|e| MlsError::Codec(format!("kp serialize: {e:?}")))
+            .map_err(|e| MlsError::Codec(format!("kp serialize: {e:?}")))?;
+        // Owner decision round 4: a PQ KeyPackage carries the required ML-DSA-65 signature over
+        // all of it. A classic one stays bare, so a classic admin from before this change can
+        // still parse it until the cutoff.
+        if suite == Suite::Pq {
+            return pq_sig::attach(&self.pq, Label::KeyPackage, 0, b"", &kp).map_err(pq_err);
+        }
+        Ok(kp)
     }
 
     /// Create a new MLS group (the creator becomes its first member).
@@ -243,6 +295,9 @@ impl MlsMember {
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(CIPHERSUITE)
             .use_ratchet_tree_extension(true)
+            .capabilities(capabilities())
+            .with_leaf_node_extensions(self.pq_leaf_extensions()?)
+            .map_err(|e| MlsError::Group(format!("create leaf extensions: {e:?}")))?
             .build();
         let group = MlsGroup::new(
             &self.provider,
@@ -274,6 +329,8 @@ impl MlsMember {
             .use_ratchet_tree_extension(true)
             .capabilities(capabilities())
             .with_group_context_extensions(owner_extensions(owner)?)
+            .with_leaf_node_extensions(self.pq_leaf_extensions()?)
+            .map_err(|e| MlsError::Group(format!("create leaf extensions: {e:?}")))?
             .build();
         let group = MlsGroup::new(
             &self.provider,
@@ -340,6 +397,7 @@ impl MlsMember {
                 LeafNodeParameters::builder()
                     .with_credential_with_key(self.credential_with_key.clone())
                     .with_capabilities(capabilities())
+                    .with_extensions(self.pq_leaf_extensions()?)
                     .build(),
             )
             .load_psks(self.provider.storage())
@@ -358,6 +416,7 @@ impl MlsMember {
             .into_commit()
             .tls_serialize_detached()
             .map_err(|e| MlsError::Codec(format!("external commit serialize: {e:?}")))?;
+        let commit = handle.seal_as(self, Label::Commit, pq_sig::NEW_MEMBER, commit)?;
         Ok((handle, commit))
     }
 
@@ -367,6 +426,12 @@ impl MlsMember {
         welcome_bytes: &[u8],
         ratchet_tree_bytes: &[u8],
     ) -> Result<GroupHandle, MlsError> {
+        // Owner decision round 4: a PQ Welcome must carry the adder's ML-DSA-65 signature.
+        let (welcome_bytes, pq_sig) = match pq_sig::split(welcome_bytes) {
+            Ok(m) => (m.body, Some(m)),
+            Err(PqSigError::Missing) => (welcome_bytes, None),
+            Err(e) => return Err(pq_err(e)),
+        };
         let msg = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
             .map_err(|e| MlsError::Codec(format!("welcome deser: {e:?}")))?;
         let welcome = match msg.extract() {
@@ -374,7 +439,10 @@ impl MlsMember {
             other => return Err(MlsError::Group(format!("expected Welcome, got {other:?}"))),
         };
         // L9-WP09: refuse another suite before OpenMLS stages anything into the keystore.
-        mls_suite::from_ciphersuite(welcome.ciphersuite())?;
+        let suite = mls_suite::from_ciphersuite(welcome.ciphersuite())?;
+        if suite == Suite::Pq && pq_sig.is_none() {
+            return Err(pq_err(PqSigError::Missing));
+        }
         let ratchet_tree = RatchetTreeIn::tls_deserialize_exact(ratchet_tree_bytes)
             .map_err(|e| MlsError::Codec(format!("ratchet tree deser: {e:?}")))?;
         let staged = StagedWelcome::new_from_welcome(
@@ -384,10 +452,29 @@ impl MlsMember {
             Some(ratchet_tree),
         )
         .map_err(|e| MlsError::Group(format!("staged welcome: {e:?}")))?;
+        if let (Suite::Pq, Some(m)) = (suite, pq_sig) {
+            if staged.welcome_sender_index().u32() != m.signer {
+                return Err(pq_err(PqSigError::Invalid));
+            }
+            let sender = staged
+                .welcome_sender()
+                .map_err(|e| MlsError::Group(format!("welcome sender: {e:?}")))?;
+            let pk = pq_key_of(sender).ok_or(pq_err(PqSigError::BadKey))?;
+            pq_sig::verify(
+                pk,
+                Label::Welcome,
+                staged.group_context().group_id().as_slice(),
+                &m,
+            )
+            .map_err(pq_err)?;
+        }
         let group = staged
             .into_group(&self.provider)
             .map_err(|e| MlsError::Group(format!("into_group: {e:?}")))?;
-        GroupHandle::accepted(group)
+        let handle = GroupHandle::accepted(group)?;
+        // Every member of a PQ group must carry an ML-DSA key, or its commits could never verify.
+        handle.require_pq_leaves()?;
+        Ok(handle)
     }
 }
 
@@ -395,6 +482,10 @@ impl MlsMember {
 /// read without staging anything into a keystore, so a caller's suite policy can refuse the join
 /// first (owner decision 8). OpenMLS still checks the suite against the verified group on join.
 pub fn join_message_ciphersuite(message: &[u8]) -> Result<u16, MlsError> {
+    let message = match pq_sig::split(message) {
+        Ok(m) => m.body,
+        Err(_) => message,
+    };
     let msg = MlsMessageIn::tls_deserialize_exact(message)
         .map_err(|e| MlsError::Codec(format!("join message deser: {e:?}")))?;
     match msg.extract() {
@@ -455,6 +546,60 @@ impl GroupHandle {
         Ok(GroupHandle { group })
     }
 
+    /// Owner decision round 4: whether this group requires ML-DSA-65 signatures (the PQ suite).
+    pub fn requires_pq_sig(&self) -> bool {
+        matches!(mls_suite::from_ciphersuite(self.group.ciphersuite()), Ok(Suite::Pq))
+    }
+
+    /// `bytes` with `member`'s ML-DSA-65 signature attached when this group requires one, signed
+    /// as this member's own leaf. Call it with the leaf index from BEFORE the merge of the commit
+    /// (see [`Self::seal_as`]).
+    fn seal(&self, member: &MlsMember, label: Label, bytes: Vec<u8>) -> Result<Vec<u8>, MlsError> {
+        let me = self.group.own_leaf_index().u32();
+        self.seal_as(member, label, me, bytes)
+    }
+
+    fn seal_as(
+        &self,
+        member: &MlsMember,
+        label: Label,
+        signer: u32,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, MlsError> {
+        if !self.requires_pq_sig() {
+            return Ok(bytes);
+        }
+        pq_sig::attach(&member.pq, label, signer, self.group.group_id().as_slice(), &bytes)
+            .map_err(pq_err)
+    }
+
+    /// Every leaf of a PQ group carries a well-formed ML-DSA-65 key.
+    fn require_pq_leaves(&self) -> Result<(), MlsError> {
+        if !self.requires_pq_sig() {
+            return Ok(());
+        }
+        for m in self.group.members() {
+            let leaf = self.group.public_group().leaf(m.index);
+            if leaf.and_then(pq_key_of).is_none() {
+                return Err(MlsError::PqSig(format!(
+                    "member at leaf {} has no ML-DSA-65 key",
+                    m.index.u32()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A KeyPackage for this group, as bare MLS bytes: in a PQ group its ML-DSA-65 signature must
+    /// verify under the key its own leaf carries (which the leaf's Ed25519 signature binds to the
+    /// credential), so the two signatures cover each other.
+    fn open_key_package<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], MlsError> {
+        if !self.requires_pq_sig() {
+            return Ok(bytes);
+        }
+        open_pq_key_package(bytes)
+    }
+
     /// **INVITE-S2 (owner).** Export this group's public [`GroupInfo`] so a token-holder
     /// can self-admit by external commit while the owner is offline (`external_commit_join`).
     ///
@@ -497,6 +642,7 @@ impl GroupHandle {
         owner: &MlsMember,
         joiner_key_package: &[u8],
     ) -> Result<AddOutput, MlsError> {
+        let joiner_key_package = self.open_key_package(joiner_key_package)?;
         let kp_in = KeyPackageIn::tls_deserialize_exact(joiner_key_package)
             .map_err(|e| MlsError::Codec(format!("kp deser: {e:?}")))?;
         let kp = kp_in
@@ -515,6 +661,8 @@ impl GroupHandle {
         let welcome = welcome
             .tls_serialize_detached()
             .map_err(|e| MlsError::Codec(format!("welcome serialize: {e:?}")))?;
+        let commit = self.seal(owner, Label::Commit, commit)?;
+        let welcome = self.seal(owner, Label::Welcome, welcome)?;
         let ratchet_tree = self
             .group
             .export_ratchet_tree()
@@ -552,7 +700,8 @@ impl GroupHandle {
         }
         let mut kps = Vec::with_capacity(joiner_key_packages.len());
         for bytes in joiner_key_packages {
-            let kp_in = KeyPackageIn::tls_deserialize_exact(bytes.as_slice())
+            let bytes = self.open_key_package(bytes)?;
+            let kp_in = KeyPackageIn::tls_deserialize_exact(bytes)
                 .map_err(|e| MlsError::Codec(format!("kp deser: {e:?}")))?;
             kps.push(
                 kp_in
@@ -573,6 +722,8 @@ impl GroupHandle {
         let welcome = welcome
             .tls_serialize_detached()
             .map_err(|e| MlsError::Codec(format!("welcome serialize: {e:?}")))?;
+        let commit = self.seal(owner, Label::Commit, commit)?;
+        let welcome = self.seal(owner, Label::Welcome, welcome)?;
         let ratchet_tree = self
             .group
             .export_ratchet_tree()
@@ -625,6 +776,7 @@ impl GroupHandle {
         let commit = commit
             .tls_serialize_detached()
             .map_err(|e| MlsError::Codec(format!("remove commit serialize: {e:?}")))?;
+        let commit = self.seal(admin, Label::Commit, commit)?;
         let ratchet_tree = self
             .group
             .export_ratchet_tree()
@@ -642,10 +794,62 @@ impl GroupHandle {
         member: &MlsMember,
         commit_bytes: &[u8],
     ) -> Result<(), MlsError> {
+        // Owner decision round 4: in a PQ group a Commit without a valid ML-DSA-65 signature of
+        // its committer is refused before anything is merged.
+        let signed = if self.requires_pq_sig() {
+            Some(pq_sig::split(commit_bytes).map_err(pq_err)?)
+        } else {
+            None
+        };
+        // A member's Commit is verified BEFORE OpenMLS processes it (which consumes the handshake
+        // ratchet), under the key of the leaf the trailer names.
+        if let Some(m) = signed.filter(|m| m.signer != pq_sig::NEW_MEMBER) {
+            let pk = self
+                .group
+                .public_group()
+                .leaf(LeafNodeIndex::new(m.signer))
+                .and_then(pq_key_of)
+                .ok_or(pq_err(PqSigError::BadKey))?;
+            pq_sig::verify(pk, Label::Commit, self.group.group_id().as_slice(), &m)
+                .map_err(pq_err)?;
+        }
+        let commit_bytes = signed.map(|m| m.body).unwrap_or(commit_bytes);
         let processed = self.process(member, commit_bytes)?;
         let committer = basic_credential_identity(processed.credential())?;
+        let sender = processed.sender().clone();
         match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                if let Some(m) = signed {
+                    match (&sender, m.signer) {
+                        // Verified above; the authenticated MLS sender must be that leaf.
+                        (Sender::Member(i), s) if s != pq_sig::NEW_MEMBER && i.u32() == s => {}
+                        // An external commit is a PublicMessage (nothing consumed): verify now,
+                        // under the key in the joiner's own new leaf.
+                        (Sender::NewMemberCommit, pq_sig::NEW_MEMBER) => {
+                            let pk = staged
+                                .update_path_leaf_node()
+                                .and_then(pq_key_of)
+                                .ok_or(pq_err(PqSigError::BadKey))?;
+                            pq_sig::verify(pk, Label::Commit, self.group.group_id().as_slice(), &m)
+                                .map_err(pq_err)?;
+                        }
+                        _ => return Err(pq_err(PqSigError::Invalid)),
+                    }
+                    // The committer's signature covers the Adds; each new leaf must still carry
+                    // an ML-DSA key, and so must the committer's own new leaf.
+                    for add in staged.add_proposals() {
+                        if pq_key_of(add.add_proposal().key_package().leaf_node()).is_none() {
+                            return Err(MlsError::PqSig("an added member has no ML-DSA-65 key".into()));
+                        }
+                    }
+                    if let Some(leaf) = staged.update_path_leaf_node() {
+                        if pq_key_of(leaf).is_none() {
+                            return Err(MlsError::PqSig(
+                                "the committer's new leaf has no ML-DSA-65 key".into(),
+                            ));
+                        }
+                    }
+                }
                 // GC-2: the owner in the group context changes only by a commit from the
                 // current owner. OpenMLS accepts a GroupContextExtensions commit from any
                 // member, so this is checked here, before the merge.
@@ -701,9 +905,10 @@ impl GroupHandle {
         self.group
             .merge_pending_commit(&member.provider)
             .map_err(|e| MlsError::Group(format!("merge commit: {e:?}")))?;
-        commit
+        let commit = commit
             .tls_serialize_detached()
-            .map_err(|e| MlsError::Codec(format!("commit serialize: {e:?}")))
+            .map_err(|e| MlsError::Codec(format!("commit serialize: {e:?}")))?;
+        self.seal(member, Label::Commit, commit)
     }
 
     /// Encrypt an application message. Returns opaque ciphertext bytes.
@@ -762,7 +967,10 @@ fn capabilities() -> Capabilities {
     Capabilities::new(
         None,
         Some(&suites),
-        Some(&[ExtensionType::Unknown(OWNER_EXTENSION_TYPE)]),
+        Some(&[
+            ExtensionType::Unknown(OWNER_EXTENSION_TYPE),
+            ExtensionType::Unknown(PQ_SIG_EXTENSION_TYPE),
+        ]),
         None,
         None,
     )
@@ -835,8 +1043,13 @@ pub fn verify_incoming_key_package(
     // (3) The KeyPackage bytes must actually carry the attested signature key and
     //     wallet identity, or a relay could keep a real attestation and swap the
     //     package under it.
+    // (4) Owner decision round 4: a PQ KeyPackage must carry a valid ML-DSA-65 signature.
+    let kp_bytes = match crate::kp_header::suite_of(&pubn.key_package) {
+        Some(s) if crate::suite_policy::is_pq(s) => open_pq_key_package(&pubn.key_package)?,
+        _ => pubn.key_package.as_slice(),
+    };
     let provider = OpenMlsRustCrypto::default();
-    let kp_in = KeyPackageIn::tls_deserialize_exact(pubn.key_package.as_slice())
+    let kp_in = KeyPackageIn::tls_deserialize_exact(kp_bytes)
         .map_err(|e| MlsError::Codec(format!("kp deser: {e:?}")))?;
     let kp = kp_in
         .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -855,6 +1068,46 @@ pub fn verify_incoming_key_package(
         ));
     }
     Ok(())
+}
+
+fn pq_err(e: PqSigError) -> MlsError {
+    MlsError::PqSig(e.to_string())
+}
+
+fn store_pq_seed(provider: &OpenMlsRustCrypto, pq: &PqSigner) -> Result<(), MlsError> {
+    provider
+        .storage()
+        .values
+        .write()
+        .map_err(|_| MlsError::Crypto("keystore lock poisoned".into()))?
+        .insert(PQ_SEED_STORAGE_KEY.to_vec(), pq.export_seed().to_vec());
+    Ok(())
+}
+
+/// The ML-DSA-65 key a leaf carries, if well formed.
+fn pq_key_of(leaf: &LeafNode) -> Option<&[u8]> {
+    leaf.extensions()
+        .unknown(PQ_SIG_EXTENSION_TYPE)
+        .map(|u| u.0.as_slice())
+        .filter(|k| k.len() == MLDSA65_PK_LEN)
+}
+
+/// Split a PQ KeyPackage's trailer and verify it under the key its own leaf carries.
+fn open_pq_key_package(bytes: &[u8]) -> Result<&[u8], MlsError> {
+    let signed = pq_sig::split(bytes).map_err(pq_err)?;
+    if signed.signer != 0 {
+        return Err(pq_err(PqSigError::Malformed));
+    }
+    let body = signed.body;
+    let kp = KeyPackageIn::tls_deserialize_exact(body)
+        .map_err(|e| MlsError::Codec(format!("kp deser: {e:?}")))?;
+    let provider = OpenMlsRustCrypto::default();
+    let kp = kp
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .map_err(|e| MlsError::Group(format!("kp validate: {e:?}")))?;
+    let pk = pq_key_of(kp.leaf_node()).ok_or(pq_err(PqSigError::BadKey))?;
+    pq_sig::verify(pk, Label::KeyPackage, b"", &signed).map_err(pq_err)?;
+    Ok(body)
 }
 
 fn content_kind(c: &ProcessedMessageContent) -> &'static str {
@@ -893,6 +1146,9 @@ pub enum MlsError {
     /// must update.
     #[error("mls ciphersuite {0:#06x} is recognized but not available in this build; update or move the group")]
     SuiteNotInThisBuild(u16),
+    /// Owner decision round 4: the required ML-DSA-65 signature is missing or does not verify.
+    #[error("post-quantum signature refused: {0}")]
+    PqSig(String),
 }
 
 #[cfg(test)]

@@ -97,16 +97,22 @@ fn pq_group_create_add_message() {
 fn a_pq_key_package_is_two_xwing_keys_larger() {
     let bob = MlsMember::new(&BOB).unwrap();
     let classic = bob.fresh_key_package().unwrap();
-    let pq = bob.fresh_key_package_for(Suite::Pq).unwrap();
+    // Owner decision round 4: a PQ package also carries an ML-DSA-65 trailer; compare the MLS
+    // bytes (both packages carry the same ML-DSA key in their leaf).
+    let signed = bob.fresh_key_package_for(Suite::Pq).unwrap();
+    assert_eq!(signed.len() - comms_core::pq_sig::TRAILER_LEN, comms_core::pq_sig::split(&signed).unwrap().body.len());
+    let pq = comms_core::pq_sig::split(&signed).unwrap().body.to_vec();
     let extra = pq.len() as i64 - classic.len() as i64;
     assert!(
         (2368..=2372).contains(&extra),
         "two X-Wing keys instead of two X25519 keys: +{extra} bytes"
     );
+    // Owner decision round 4 raised the budget from 4 KiB: every leaf now carries a 1,952-byte
+    // ML-DSA-65 key and the package a 3,322-byte signature trailer. Signed, it stays under 8 KiB.
     assert!(
-        pq.len() < 4096,
-        "a PQ KeyPackage stays under 4 KiB: {}",
-        pq.len()
+        signed.len() < 8192,
+        "a signed PQ KeyPackage stays under 8 KiB: {}",
+        signed.len()
     );
 }
 

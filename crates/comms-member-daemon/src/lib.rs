@@ -929,9 +929,19 @@ impl MemberDaemon {
         for m in &roster {
             match self.relay.take_key_package_for(&m.wallet, Some(pq)) {
                 Ok(Some(kp)) => {
-                    comms_core::mls::verify_incoming_key_package(&kp, &m.wallet)
-                        .map_err(|e| DaemonError::Mls(e.to_string()))?;
-                    kps.push((m.clone(), kp));
+                    // A package that fails verification (for example a PQ package from a client
+                    // without the required ML-DSA signature, owner decision round 4) counts as
+                    // no usable PQ package: that member blocks the move like an older client.
+                    match comms_core::mls::verify_incoming_key_package(&kp, &m.wallet) {
+                        Ok(()) => kps.push((m.clone(), kp)),
+                        Err(e) => {
+                            self.note_migration(format!(
+                                "PQ key package of {} refused: {e}",
+                                hex::encode(m.wallet.0)
+                            ));
+                            missing.push(m.wallet);
+                        }
+                    }
                 }
                 Ok(None) => missing.push(m.wallet),
                 Err(e) => return Err(DaemonError::Relay(e)),
