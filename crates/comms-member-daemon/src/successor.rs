@@ -93,7 +93,7 @@ mod tests {
         for bad in [
             String::new(),
             "zz:0011".to_string(),
-            format!("{g}"),
+            g.to_string(),
             format!("{g}:11"),
             format!("{g}:00110"),
             format!("{g}:0001"),
