@@ -8,7 +8,10 @@
 //!   Signatures stay Ed25519 (FIPS 186-5, not post-quantum): authentication, not secrecy, so a
 //!   later quantum attacker cannot read recorded traffic, only forge future signatures.
 //!
-//! The PQ codepoint is provisional (draft-ietf-mls-pq-ciphersuites), so only citrate-comms
+//! The PQ code point on the wire is the one this build's OpenMLS uses: 0x004E on OpenMLS 0.9
+//! (provisional). draft-ietf-mls-pq-ciphersuites-08 assigns 0x0011 to the same suite; both are
+//! recognized by [`crate::suite_policy`], and a recognized code point this build cannot run is
+//! [`MlsError::SuiteNotInThisBuild`], not [`MlsError::UnsupportedSuite`]. Only citrate-comms
 //! clients interoperate on it, which is all a group ever contains. Both suites use the same
 //! RustCrypto provider and the same Ed25519 signer, so one member key and one keystore serve
 //! both. An MLS group keeps its suite for life; moving an existing group to PQ is a successor
@@ -21,8 +24,8 @@ use openmls::prelude::Ciphersuite;
 
 use crate::mls::MlsError;
 
-/// The env flag that lets a member daemon create PQ groups and publish PQ key packages.
-pub const PQ_MLS_ENV: &str = "CITRATE_COMMS_PQ_MLS";
+/// The env flag for PQ groups (on by default, owner decision 8); see [`crate::suite_policy`].
+pub use crate::suite_policy::PQ_MLS_ENV;
 
 /// One of the two accepted suites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,12 +63,16 @@ impl Suite {
 /// Both accepted suites, classic first.
 pub const ACCEPTED: [Suite; 2] = [Suite::Classic, Suite::Pq];
 
-/// The suite for a codepoint, or [`MlsError::UnsupportedSuite`].
+/// The suite for a codepoint; [`MlsError::SuiteNotInThisBuild`] for a PQ code point citrate-comms
+/// recognizes but this build's OpenMLS does not use, [`MlsError::UnsupportedSuite`] otherwise.
 pub fn from_codepoint(v: u16) -> Result<Suite, MlsError> {
-    ACCEPTED
-        .into_iter()
-        .find(|s| s.codepoint() == v)
-        .ok_or(MlsError::UnsupportedSuite(v))
+    if let Some(s) = ACCEPTED.into_iter().find(|s| s.codepoint() == v) {
+        return Ok(s);
+    }
+    match crate::suite_policy::classify(v) {
+        Some(_) => Err(MlsError::SuiteNotInThisBuild(v)),
+        None => Err(MlsError::UnsupportedSuite(v)),
+    }
 }
 
 /// The suite of an OpenMLS ciphersuite, or [`MlsError::UnsupportedSuite`].
@@ -91,12 +98,9 @@ pub fn describe(s: Suite) -> SuiteParts {
     }
 }
 
-/// Parse [`PQ_MLS_ENV`]: unset, empty, `0`, `false` or `off` is off; `1`, `true` or `on` is on;
-/// anything else is refused.
+/// Parse [`PQ_MLS_ENV`]: unset, empty, `1`, `true` or `on` is on (the default since owner
+/// decision 8); `0`, `false` or `off` is off (classic new groups, only until the cutoff);
+/// anything else is refused. Same rules as [`crate::suite_policy::SuitePolicy::from_env_values`].
 pub fn pq_mls_enabled(v: Option<&str>) -> Result<bool, String> {
-    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("0") | Some("false") | Some("off") => Ok(false),
-        Some("1") | Some("true") | Some("on") => Ok(true),
-        Some(other) => Err(format!("{PQ_MLS_ENV} must be 1 or 0, got {other:?}")),
-    }
+    crate::suite_policy::SuitePolicy::from_env_values(v, None).map(|p| p.pq_default)
 }

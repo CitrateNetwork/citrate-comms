@@ -16,8 +16,9 @@
 
 use comms_core::identity::EthWallet;
 use comms_core::mls::{GroupHandle, MlsMember};
-use comms_core::mls_suite::{self, Suite};
+use comms_core::mls_suite::Suite;
 use comms_core::rbac;
+use comms_core::suite_policy::{PolicyRefusal, SuitePolicy};
 use comms_proto::{
     ClaimSubmission, Envelope, EnvelopeKind, EpochId, GroupId, KeyPackagePublication, Role,
     RoleAssertion, WalletAddress,
@@ -59,6 +60,10 @@ pub enum DaemonError {
     /// L4-WP05: a name or nickname refused by the name rules or the role rules.
     #[error("name refused: {0}")]
     Name(String),
+    /// Owner decision 8: the group's ciphersuite is refused by the suite policy (a classic group
+    /// after the cutoff, or a suite citrate-comms does not use).
+    #[error("{0}")]
+    SuitePolicy(#[from] PolicyRefusal),
 }
 
 /// A member of a group as the daemon tracks it: the wallet, the MLS signature pubkey (to map to a
@@ -169,9 +174,11 @@ pub struct MemberDaemon {
     /// `Some` = snapshot every MLS + registry mutation to an encrypted file and rehydrate
     /// it on startup.
     persist: Option<PersistCtx>,
-    /// L9-WP09: create new groups on the PQ suite (0x004E) and keep a PQ KeyPackage published
-    /// beside the classic one. From `CITRATE_COMMS_PQ_MLS` at start-up; off by default.
-    pq_mls: bool,
+    /// Owner decision 8: the suite policy. New groups are PQ by default (`CITRATE_COMMS_PQ_MLS`
+    /// opts out only until the cutoff), a PQ KeyPackage is always published, a classic one only
+    /// until the cutoff (`CITRATE_COMMS_CLASSIC_MLS_CUTOFF`), and classic groups are refused from
+    /// the cutoff on. Read from the environment at start-up.
+    policy: SuitePolicy,
     /// GC-2: why recent incoming role grants were refused (newest last, bounded by
     /// [`GRANT_LOG_CAP`]). In memory only.
     grant_log: Vec<String>,
@@ -516,15 +523,10 @@ impl MemberDaemon {
         let mut d_now = now;
         login(relay.as_mut(), &wallet, &domain, d_now)?;
         d_now += 1;
-        publish_kp(relay.as_mut(), &wallet, &mls, &domain, d_now)?;
-        // L9-WP09: with the flag on, a PQ KeyPackage too, so PQ groups can add this member.
-        let pq_mls =
-            mls_suite::pq_mls_enabled(std::env::var(mls_suite::PQ_MLS_ENV).ok().as_deref())
-                .map_err(DaemonError::Mls)?;
-        if pq_mls {
-            d_now += 1;
-            publish_kp_for(relay.as_mut(), &wallet, &mls, &domain, d_now, Suite::Pq)?;
-        }
+        // Owner decision 8: a PQ KeyPackage always (so PQ groups can add this member), and a
+        // classic one only while classic groups may still be used.
+        let policy = SuitePolicy::from_env().map_err(DaemonError::Mls)?;
+        publish_member_kps(relay.as_mut(), &wallet, &mls, &domain, &mut d_now, &policy)?;
         // A networked relay signs in again by itself after a redial (in the background, so no
         // request waits on it). It gets its own copy of the comms key, in this process only.
         let signer_wallet = EthWallet::from_secret_key(&wallet.secret_bytes())
@@ -543,7 +545,7 @@ impl MemberDaemon {
             groups,
             now: d_now + 1,
             persist,
-            pq_mls,
+            policy,
             grant_log: Vec::new(),
             inbox,
             consumed,
@@ -776,12 +778,12 @@ impl MemberDaemon {
         self.grant_log.clone()
     }
 
-    /// L9-WP09: whether new groups are created on the PQ suite.
+    /// Whether a group created now uses the PQ suite (the default; see [`SuitePolicy`]).
     pub fn pq_mls(&self) -> bool {
-        self.pq_mls
+        self.policy.new_group_is_pq(wall_ms())
     }
 
-    /// L9-WP09: turn PQ groups on for this daemon (as `CITRATE_COMMS_PQ_MLS=1` does at start-up)
+    /// L9-WP09: turn PQ groups on for this daemon (undoes a `CITRATE_COMMS_PQ_MLS=0` opt-out)
     /// and publish a PQ KeyPackage. Groups that already exist keep their suite.
     pub fn enable_pq_mls(&mut self) -> Result<(), DaemonError> {
         let now = self.tick();
@@ -793,11 +795,39 @@ impl MemberDaemon {
             now,
             Suite::Pq,
         )?;
-        self.pq_mls = true;
+        self.policy.pq_default = true;
         self.persist_state()
     }
 
-    /// L9-WP09: the ciphersuite codepoint of `gid` (0x0001 classic, 0x004E PQ).
+    /// This daemon's suite policy.
+    pub fn suite_policy(&self) -> SuitePolicy {
+        self.policy
+    }
+
+    /// Replace the suite policy (operator configuration, tests). Like the environment, it may
+    /// only bring the classic cutoff forward, never push it past the compiled default.
+    pub fn set_suite_policy(&mut self, policy: SuitePolicy) -> Result<(), DaemonError> {
+        if policy.classic_cutoff_ms > SuitePolicy::default().classic_cutoff_ms {
+            return Err(DaemonError::Mls(format!(
+                "{} may only bring the cutoff forward",
+                comms_core::suite_policy::CLASSIC_CUTOFF_ENV
+            )));
+        }
+        self.policy = policy;
+        Ok(())
+    }
+
+    /// Owner decision 8: whether `gid`'s suite may be used now (send, add, invite).
+    fn admit_group_suite(&self, gid: GroupId) -> Result<(), DaemonError> {
+        let cp = self
+            .group_ciphersuite(gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        self.policy.check_group(cp, wall_ms())?;
+        Ok(())
+    }
+
+    /// L9-WP09: the ciphersuite code point of `gid` (0x0001 classic; this build's PQ code point,
+    /// 0x004E on OpenMLS 0.9, see `comms_core::suite_policy`).
     pub fn group_ciphersuite(&self, gid: GroupId) -> Option<u16> {
         self.groups
             .iter()
@@ -823,7 +853,17 @@ impl MemberDaemon {
     /// `owned`: name this member as owner in the group context (GC-2). Always true outside
     /// tests; `false` reproduces a group made before 0.6.0.
     fn create_group_inner(&mut self, name: String, owned: bool) -> Result<GroupId, DaemonError> {
-        let suite = if self.pq_mls {
+        // Fail fast, with no MLS state made, while the relay link is known to be down (a redial is
+        // pending): the relay could not register the group, and a PQ group's keys take long enough
+        // to make that an op would otherwise stall the caller (review P3-1).
+        let link = self.relay.link_status();
+        if link.retry_in_secs.is_some() {
+            return Err(DaemonError::Relay(
+                link.last_error
+                    .unwrap_or_else(|| "the relay is not connected".to_string()),
+            ));
+        }
+        let suite = if self.policy.new_group_is_pq(wall_ms()) {
             Suite::Pq
         } else {
             Suite::Classic
@@ -974,6 +1014,11 @@ impl MemberDaemon {
             .ratchet_tree(gid)
             .map_err(DaemonError::Relay)?
             .ok_or_else(|| DaemonError::Relay("group has no ratchet tree".into()))?;
+        // Owner decision 8: never join a classic group after the cutoff. Checked before OpenMLS
+        // stages the group into the keystore.
+        let cp = comms_core::mls::join_message_ciphersuite(welcome)
+            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        self.policy.check_group(cp, wall_ms())?;
         let handle = self
             .mls
             .join(welcome, &tree)
@@ -1092,6 +1137,7 @@ impl MemberDaemon {
         expires_at: u64,
     ) -> Result<(), DaemonError> {
         let inviter = self.wallet.address();
+        self.admit_group_suite(gid)?;
         let gi = self
             .groups
             .iter()
@@ -1145,6 +1191,11 @@ impl MemberDaemon {
             .redeem_invite(joiner, gid, token, key_package, now)
             .map_err(DaemonError::Relay)?;
         // Self-admit by external commit — no owner participation.
+        // Owner decision 8: never self-admit into a classic group after the cutoff (checked before
+        // OpenMLS stages the external commit).
+        let cp = comms_core::mls::join_message_ciphersuite(&group_info)
+            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        self.policy.check_group(cp, wall_ms())?;
         let (handle, commit) = self
             .mls
             .external_commit_join(&group_info)
@@ -1195,6 +1246,7 @@ impl MemberDaemon {
         member: WalletAddress,
     ) -> Result<AddResult, DaemonError> {
         let owner = self.wallet.address();
+        self.admit_group_suite(gid)?;
         let now = self.tick();
         // L9-WP09: a KeyPackage of the group's own suite (a PQ group takes only PQ packages).
         let suite = self
@@ -1203,7 +1255,7 @@ impl MemberDaemon {
             .find(|g| g.id == gid)
             .map(|g| g.handle.ciphersuite())
             .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
-        let want = (suite == comms_core::kp_header::PQ_SUITE).then_some(suite);
+        let want = comms_core::suite_policy::is_pq(suite).then_some(suite);
         let kp = self
             .relay
             .take_key_package_for(&member, want)
@@ -1272,6 +1324,7 @@ impl MemberDaemon {
     /// Encrypt `text` to the group and submit it to the members (excluding the owner-sender).
     pub fn send(&mut self, gid: GroupId, text: &str) -> Result<(), DaemonError> {
         let owner = self.wallet.address();
+        self.admit_group_suite(gid)?;
         let now = self.tick();
         let gi = self
             .groups
@@ -1821,27 +1874,16 @@ impl MemberDaemon {
             return;
         }
         self.now = self.now.max(wall_ms()) + 1;
-        let republished = publish_kp(
+        let mut now = self.now;
+        let republished = publish_member_kps(
             self.relay.as_mut(),
             &self.wallet,
             &self.mls,
             &self.domain,
-            self.now,
-        )
-        .and_then(|()| {
-            if !self.pq_mls {
-                return Ok(());
-            }
-            self.now += 1;
-            publish_kp_for(
-                self.relay.as_mut(),
-                &self.wallet,
-                &self.mls,
-                &self.domain,
-                self.now,
-                Suite::Pq,
-            )
-        });
+            &mut now,
+            &self.policy,
+        );
+        self.now = now;
         match republished {
             Ok(()) => {
                 self.now += 1;
@@ -1897,6 +1939,24 @@ pub fn publish_kp(
     now: u64,
 ) -> Result<(), DaemonError> {
     publish_kp_for(relay, w, m, domain, now, Suite::Classic)
+}
+
+/// Owner decision 8: publish what a current member publishes: a classic KeyPackage while classic
+/// groups may still be used (so an admin that has not moved yet can add this member), then a PQ
+/// one, always. Each publish takes its own tick of `now`.
+pub fn publish_member_kps(
+    relay: &mut dyn Relay,
+    w: &EthWallet,
+    m: &MlsMember,
+    domain: &str,
+    now: &mut u64,
+    policy: &SuitePolicy,
+) -> Result<(), DaemonError> {
+    if policy.publish_classic_key_package(wall_ms()) {
+        publish_kp_for(relay, w, m, domain, *now, Suite::Classic)?;
+        *now += 1;
+    }
+    publish_kp_for(relay, w, m, domain, *now, Suite::Pq)
 }
 
 /// L9-WP09: [`publish_kp`] for `suite` (a PQ group can add only a member with a PQ package).
