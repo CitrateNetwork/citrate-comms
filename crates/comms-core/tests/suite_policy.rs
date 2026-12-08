@@ -75,16 +75,30 @@ fn pq_is_the_default_and_the_cutoff_is_the_compiled_one() {
     assert_eq!(p.classic_cutoff_ms, DEFAULT_CUTOFF_MS);
     assert_eq!(SuitePolicy::default(), p);
     // An empty value is the same as unset: still PQ by default.
-    assert!(SuitePolicy::from_env_values(Some(""), Some("")).unwrap().pq_default);
+    assert!(
+        SuitePolicy::from_env_values(Some(""), Some(""))
+            .unwrap()
+            .pq_default
+    );
 }
 
 #[test]
 fn the_pq_flag_is_strict() {
     for on in ["1", "true", "on", " ON "] {
-        assert!(SuitePolicy::from_env_values(Some(on), None).unwrap().pq_default, "{on}");
+        assert!(
+            SuitePolicy::from_env_values(Some(on), None)
+                .unwrap()
+                .pq_default,
+            "{on}"
+        );
     }
     for off in ["0", "false", "off"] {
-        assert!(!SuitePolicy::from_env_values(Some(off), None).unwrap().pq_default, "{off}");
+        assert!(
+            !SuitePolicy::from_env_values(Some(off), None)
+                .unwrap()
+                .pq_default,
+            "{off}"
+        );
     }
     let e = SuitePolicy::from_env_values(Some("yes"), None).unwrap_err();
     assert!(e.contains(suite_policy::PQ_MLS_ENV), "{e}");
@@ -149,7 +163,10 @@ fn refusals_say_what_to_do() {
         cutoff_ms: DEFAULT_CUTOFF_MS,
     }
     .to_string();
-    assert!(e.contains("2027-03-31") && e.contains("post-quantum"), "{e}");
+    assert!(
+        e.contains("2027-03-31") && e.contains("post-quantum"),
+        "{e}"
+    );
     let e = PolicyRefusal::Unsupported(0x004D).to_string();
     assert!(e.contains("0x004d"), "{e}");
 }

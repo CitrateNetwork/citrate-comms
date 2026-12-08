@@ -17,8 +17,8 @@
 use comms_core::identity::EthWallet;
 use comms_core::mls::{GroupHandle, MlsMember};
 use comms_core::mls_suite::Suite;
-use comms_core::suite_policy::{PolicyRefusal, SuitePolicy};
 use comms_core::rbac;
+use comms_core::suite_policy::{PolicyRefusal, SuitePolicy};
 use comms_proto::{
     ClaimSubmission, Envelope, EnvelopeKind, EpochId, GroupId, KeyPackagePublication, Role,
     RoleAssertion, WalletAddress,
