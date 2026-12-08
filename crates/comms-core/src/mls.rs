@@ -391,6 +391,21 @@ impl MlsMember {
     }
 }
 
+/// The (unverified) ciphersuite code point of a serialized Welcome or GroupInfo `MlsMessage`,
+/// read without staging anything into a keystore, so a caller's suite policy can refuse the join
+/// first (owner decision 8). OpenMLS still checks the suite against the verified group on join.
+pub fn join_message_ciphersuite(message: &[u8]) -> Result<u16, MlsError> {
+    let msg = MlsMessageIn::tls_deserialize_exact(message)
+        .map_err(|e| MlsError::Codec(format!("join message deser: {e:?}")))?;
+    match msg.extract() {
+        MlsMessageBodyIn::Welcome(w) => Ok(w.ciphersuite() as u16),
+        MlsMessageBodyIn::GroupInfo(gi) => Ok(gi.ciphersuite() as u16),
+        other => Err(MlsError::Group(format!(
+            "expected Welcome or GroupInfo, got {other:?}"
+        ))),
+    }
+}
+
 /// A decrypted application message plus the authenticated MLS sender identity.
 ///
 /// `sender_identity` comes from the MLS credential that signed the message
@@ -872,6 +887,12 @@ pub enum MlsError {
     /// L9-WP09: a ciphersuite other than the two accepted ones (see `mls_suite`).
     #[error("mls ciphersuite {0:#06x} is not accepted")]
     UnsupportedSuite(u16),
+    /// A PQ code point citrate-comms recognizes (`suite_policy::classify`) that this build's
+    /// OpenMLS does not put on the wire (0x0011 on OpenMLS 0.9, or 0x004E once OpenMLS moves to
+    /// the draft-08 code points). The group must move to this build's PQ suite, or the member
+    /// must update.
+    #[error("mls ciphersuite {0:#06x} is recognized but not available in this build; update or move the group")]
+    SuiteNotInThisBuild(u16),
 }
 
 #[cfg(test)]
