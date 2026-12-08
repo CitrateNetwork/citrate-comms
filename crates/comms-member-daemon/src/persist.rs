@@ -107,6 +107,9 @@ pub struct PersistedGroup {
     pub name: String,
     pub epoch: u64,
     pub members: Vec<PersistedMember>,
+    /// L9-WP10: the PQ group this one moved to. `#[serde(default)]` for older state files.
+    #[serde(default)]
+    pub successor: Option<GroupId>,
 }
 
 /// One group's consumed window as persisted: `(group, [(group_seq, BLAKE3(ciphertext))])`.
@@ -341,6 +344,7 @@ mod tests {
                     name_stamp: None,
                     nick_stamp: None,
                 }],
+                successor: None,
             }],
         )
     }

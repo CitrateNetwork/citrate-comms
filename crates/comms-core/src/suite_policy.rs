@@ -113,8 +113,7 @@ impl SuitePolicy {
         let classic_cutoff_ms = match cutoff {
             None | Some("") => max,
             Some(raw) => {
-                let ms = parse_cutoff(raw)
-                    .map_err(|e| format!("{CLASSIC_CUTOFF_ENV}: {e}"))?;
+                let ms = parse_cutoff(raw).map_err(|e| format!("{CLASSIC_CUTOFF_ENV}: {e}"))?;
                 if ms > max {
                     return Err(format!(
                         "{CLASSIC_CUTOFF_ENV} may only bring the cutoff forward; {raw:?} is after {DEFAULT_CLASSIC_CUTOFF}"
@@ -168,7 +167,12 @@ impl SuitePolicy {
 
     /// Whether a group on `group_codepoint` moves to the PQ suite at its next member update, given
     /// the PQ code point this build puts on the wire (`linked_pq_codepoint`).
-    pub fn migrate_on_update(&self, group_codepoint: u16, linked_pq_codepoint: u16, now_ms: u64) -> bool {
+    pub fn migrate_on_update(
+        &self,
+        group_codepoint: u16,
+        linked_pq_codepoint: u16,
+        now_ms: u64,
+    ) -> bool {
         match classify(group_codepoint) {
             Some(SuiteKind::Classic) => self.new_group_is_pq(now_ms),
             Some(SuiteKind::Pq { .. }) => {
@@ -233,7 +237,9 @@ fn days_in_month(y: u64, m: u64) -> u64 {
 
 /// Days since 1970-01-01 for a date on or after it.
 fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
-    let years: u64 = (1970..y).map(|yy| if is_leap(yy) { 366 } else { 365 }).sum();
+    let years: u64 = (1970..y)
+        .map(|yy| if is_leap(yy) { 366 } else { 365 })
+        .sum();
     let months: u64 = (1..m).map(|mm| days_in_month(y, mm)).sum();
     years + months + d - 1
 }
