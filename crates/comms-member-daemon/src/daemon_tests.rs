@@ -998,14 +998,18 @@ fn after_the_cutoff_a_classic_group_refuses_send_add_and_invite_but_pq_groups_wo
         login(relay, &carol_w, domain, 2000).expect("carol login");
         publish_current_kps(relay, &carol_w, &carol_m, domain, 2001).expect("carol kp");
     }
-    refused(owner.add_member(classic, carol_w.address()).map(|_| ()));
+    // L9-WP10: the next member update after the cutoff is not refused; it MOVES the group.
+    let add = owner
+        .add_member(classic, carol_w.address())
+        .expect("the add moves the group");
+    let next = add.moved_to.expect("moved");
     let g = owner.groups.iter().find(|g| g.id == classic).expect("group kept");
-    assert_eq!(g.members.len(), 2, "nothing changed in the refused group");
-
-    // A PQ group is unaffected.
-    let pq = owner.create_group("new").expect("create");
-    owner.add_member(pq, carol_w.address()).expect("PQ add");
-    owner.send(pq, "pq after the cutoff").expect("PQ send");
+    assert_eq!(g.members.len(), 2, "the old group itself is unchanged");
+    assert!(matches!(
+        owner.send(classic, "still refused"),
+        Err(DaemonError::Moved(_))
+    ));
+    owner.send(next, "pq after the cutoff").expect("PQ send");
 }
 
 #[test]
@@ -1079,13 +1083,14 @@ fn a_pq_group_cannot_add_a_member_with_only_a_classic_key_package() {
 }
 
 #[test]
-fn a_classic_group_of_a_pq_owner_still_takes_classic_packages() {
+fn a_classic_group_of_an_opted_out_owner_still_takes_classic_packages() {
     // Groups created before the flag was turned on stay classic and keep working.
+    // L9-WP10 changed the PQ-owner case: the next add MOVES the group (see the move tests); a
+    // classic group stays classic, and takes classic packages, only while its owner opts out.
     let domain = "relay.test";
     let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
     owner.set_suite_policy(opted_out()).expect("opt out");
     let old = owner.create_group("old").expect("create");
-    owner.enable_pq_mls().expect("pq on");
     let bob_w = EthWallet::generate();
     let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
     {
@@ -1147,4 +1152,162 @@ fn a_lying_relay_cannot_put_a_classic_member_into_a_pq_group() {
     assert_eq!(g.epoch, 0, "no commit was made");
     assert_eq!(g.members.len(), 1, "bob was not added");
     owner.send(gid, "still works").expect("the group stays usable");
+}
+
+// ── L9-WP10 / owner decision 8: a classic group moves to PQ on its next member update ──
+
+/// An "older client": a raw member that publishes only a classic KeyPackage.
+fn publish_classic_only(owner: &mut MemberDaemon, domain: &str, w: &EthWallet) -> MlsMember {
+    let m = MlsMember::new(&w.address().0).expect("mls");
+    let relay = owner.relay_mut();
+    login(relay, w, domain, 2000).expect("login");
+    publish_kp(relay, w, &m, domain, 2001).expect("classic kp");
+    m
+}
+
+#[test]
+fn the_move_waits_while_a_member_has_no_pq_key_package_and_the_add_stays_classic() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.set_suite_policy(opted_out()).expect("opt out");
+    let gid = owner.create_group("old").expect("create");
+    let bob_w = EthWallet::generate();
+    publish_classic_only(&mut owner, domain, &bob_w);
+    owner.add_member(gid, bob_w.address()).expect("classic add of an older client");
+
+    owner.set_suite_policy(SuitePolicy::default()).expect("PQ default");
+    let carol_w = EthWallet::generate();
+    let carol_m = MlsMember::new(&carol_w.address().0).expect("carol mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &carol_w, domain, 2000).expect("login");
+        publish_current_kps(relay, &carol_w, &carol_m, domain, 2001).expect("kps");
+    }
+    let add = owner.add_member(gid, carol_w.address()).expect("add stays classic");
+    assert_eq!(add.moved_to, None);
+    assert_eq!(owner.group_ciphersuite(gid), Some(0x0001));
+    assert_eq!(owner.group_successor(gid), None);
+    let notes = owner.migration_notes();
+    assert!(
+        notes.iter().any(|n| n.contains(&hex::encode(bob_w.address().0))),
+        "the blocked move names the member: {notes:?}"
+    );
+    owner.send(gid, "still classic before the cutoff").expect("send");
+}
+
+#[test]
+fn after_the_cutoff_the_move_leaves_members_without_pq_packages_behind() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.set_suite_policy(opted_out()).expect("opt out");
+    let gid = owner.create_group("old").expect("create");
+    let bob_w = EthWallet::generate();
+    publish_classic_only(&mut owner, domain, &bob_w);
+    owner.add_member(gid, bob_w.address()).expect("classic add");
+
+    owner.set_suite_policy(after_cutoff()).expect("cutoff passed");
+    let carol_w = EthWallet::generate();
+    let carol_m = MlsMember::new(&carol_w.address().0).expect("carol mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &carol_w, domain, 2000).expect("login");
+        publish_current_kps(relay, &carol_w, &carol_m, domain, 2001).expect("kps");
+    }
+    let add = owner.add_member(gid, carol_w.address()).expect("the add moves the group");
+    let next = add.moved_to.expect("moved");
+    assert_eq!(owner.group_successor(gid), Some(next));
+    assert_eq!(owner.group_ciphersuite(next), Some(comms_core::kp_header::PQ_SUITE));
+    let roster: Vec<WalletAddress> = owner.roster(next).unwrap().into_iter().map(|(w, _)| w).collect();
+    assert!(roster.contains(&carol_w.address()));
+    assert!(!roster.contains(&bob_w.address()), "bob has no PQ package and is left behind");
+    assert!(owner.migration_notes().iter().any(|n| n.contains(&hex::encode(bob_w.address().0))));
+    // Carol joins the successor from the add's own Welcome.
+    let carol_g = carol_m.join(&add.welcome, &add.ratchet_tree).expect("carol joins");
+    assert_eq!(carol_g.ciphersuite(), comms_core::kp_header::PQ_SUITE);
+    // The old group is read-only here.
+    match owner.send(gid, "old") {
+        Err(DaemonError::Moved(h)) => assert_eq!(h, hex::encode(next.0)),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    owner.send(next, "new").expect("the successor works");
+}
+
+#[test]
+fn explicit_move_by_the_owner_and_never_twice() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.set_suite_policy(opted_out()).expect("opt out");
+    let gid = owner.create_group("old").expect("create");
+    let bob_w = EthWallet::generate();
+    onboard_member(&mut owner, domain, gid, &bob_w);
+    let next = owner.migrate_group_to_pq(gid).expect("move");
+    assert_eq!(owner.group_ciphersuite(next), Some(comms_core::kp_header::PQ_SUITE));
+    assert_eq!(owner.list_groups().iter().find(|(g, _)| *g == next).map(|(_, n)| n.as_str()), Some("old"));
+    assert!(matches!(owner.migrate_group_to_pq(gid), Err(DaemonError::Moved(_))));
+    assert!(owner.migrate_group_to_pq(next).is_err(), "a PQ group does not move again");
+    assert!(matches!(owner.publish_invite(gid, [1; 32], u64::MAX), Err(DaemonError::Moved(_))));
+}
+
+#[test]
+fn a_group_made_before_owners_existed_does_not_move() {
+    // No owner in the group context (pre-0.6.0): nobody can authenticate a pointer for it.
+    let mut d = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon up");
+    d.set_suite_policy(opted_out()).expect("opt out");
+    let gid = d.create_group_without_owner_for_test("legacy").expect("create");
+    assert!(matches!(d.migrate_group_to_pq(gid), Err(DaemonError::Rbac(_))));
+}
+
+#[test]
+fn the_move_survives_a_restart() {
+    let domain = "relay.test";
+    let tmp = tempfile::tempdir().expect("tmp dir");
+    let state_dir = tmp.path().join("state");
+    let wallet = EthWallet::generate();
+    let seed = wallet.secret_bytes();
+    let (gid, next);
+    {
+        let mut owner =
+            MemberDaemon::new_persistent(wallet, domain, 1000, state_dir.clone(), &seed).expect("boot 1");
+        owner.set_suite_policy(opted_out()).expect("opt out");
+        gid = owner.create_group("old").expect("create");
+        let bob = EthWallet::generate();
+        onboard_member(&mut owner, domain, gid, &bob);
+        next = owner.migrate_group_to_pq(gid).expect("move");
+    }
+    let wallet2 = EthWallet::from_secret_key(&seed).expect("wallet");
+    let mut owner2 =
+        MemberDaemon::new_persistent(wallet2, domain, 9000, state_dir, &seed).expect("boot 2");
+    assert_eq!(owner2.group_successor(gid), Some(next));
+    assert!(matches!(owner2.send(gid, "x"), Err(DaemonError::Moved(_))));
+    assert_eq!(owner2.group_ciphersuite(next), Some(comms_core::kp_header::PQ_SUITE));
+}
+
+#[test]
+fn ipc_lists_the_suite_and_successor_and_moves_a_group() {
+    let domain = "relay.test";
+    let mut d = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("daemon up");
+    d.set_suite_policy(opted_out()).expect("opt out");
+    let gid = d.create_group("old").expect("create");
+    let bob_w = EthWallet::generate();
+    onboard_member(&mut d, domain, gid, &bob_w);
+    let req: crate::ipc::Request = serde_json::from_value(serde_json::json!({
+        "op": "migrateGroupPq",
+        "group": hex::encode(gid.0),
+    }))
+    .expect("request parses");
+    let next = match crate::ipc::handle_request(&mut d, req) {
+        crate::ipc::Response::Migrated { successor } => successor,
+        other => panic!("expected Migrated, got {other:?}"),
+    };
+    match crate::ipc::handle_request(&mut d, crate::ipc::Request::ListGroups) {
+        crate::ipc::Response::Groups { groups } => {
+            let old = groups.iter().find(|g| g.id == hex::encode(gid.0)).expect("old listed");
+            assert_eq!(old.ciphersuite, Some(0x0001));
+            assert_eq!(old.successor.as_deref(), Some(next.as_str()));
+            let new = groups.iter().find(|g| g.id == next).expect("successor listed");
+            assert_eq!(new.ciphersuite, Some(comms_core::kp_header::PQ_SUITE));
+            assert_eq!(new.successor, None);
+        }
+        other => panic!("expected Groups, got {other:?}"),
+    }
 }

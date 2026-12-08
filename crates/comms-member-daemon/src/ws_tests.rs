@@ -1522,3 +1522,149 @@ fn after_the_cutoff_a_member_refuses_to_join_a_classic_group() {
     }
     assert!(bob.list_groups().is_empty());
 }
+
+// ── L9-WP10: members follow a classic group to its PQ successor over a real relay ──
+
+fn join_all(d: &mut MemberDaemon) -> Vec<GroupId> {
+    for _ in 0..60 {
+        let j = d.join_pending().expect("join");
+        if !j.is_empty() {
+            return j;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Vec::new()
+}
+
+fn opted_out_policy() -> comms_core::suite_policy::SuitePolicy {
+    comms_core::suite_policy::SuitePolicy {
+        pq_default: false,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn members_follow_a_classic_group_to_its_pq_successor_on_the_next_add() {
+    let owner_w = EthWallet::generate();
+    let url = spawn_ws_relay(owner_w.address());
+    let mut owner = ws_member(&url, owner_w);
+    owner.set_suite_policy(opted_out_policy()).expect("opt out");
+    let old = owner.create_group("deals").expect("create");
+    let bob_w = EthWallet::generate();
+    let bob_addr = bob_w.address();
+    let mut bob = ws_member(&url, bob_w);
+    owner.add_member(old, bob_addr).expect("classic add");
+    assert_eq!(join_all(&mut bob), vec![old]);
+    owner.send(old, "classic history").expect("send");
+    assert!(await_body(&mut bob, old, "classic history"));
+
+    // The owner's policy moves to PQ; the next add moves the group.
+    owner
+        .set_suite_policy(comms_core::suite_policy::SuitePolicy::default())
+        .expect("PQ default");
+    let carol_w = EthWallet::generate();
+    let carol_addr = carol_w.address();
+    let mut carol = ws_member(&url, carol_w);
+    let add = owner.add_member(old, carol_addr).expect("add carol");
+    let next = add.moved_to.expect("the add moved the group");
+    assert_eq!(owner.group_ciphersuite(next), Some(comms_core::kp_header::PQ_SUITE));
+
+    // Bob reads the pointer in the old group and follows it under the same (local) name.
+    let old_name = bob
+        .list_groups()
+        .into_iter()
+        .find(|(g, _)| *g == old)
+        .map(|(_, n)| n)
+        .expect("bob has the old group");
+    let mut followed = false;
+    for _ in 0..60 {
+        let _ = bob.poll_messages(old);
+        if bob.list_groups().iter().any(|(g, n)| *g == next && *n == old_name) {
+            followed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(followed, "bob follows to the successor: {:?}", bob.list_groups());
+    assert_eq!(bob.group_successor(old), Some(next));
+    assert_eq!(bob.group_ciphersuite(next), Some(comms_core::kp_header::PQ_SUITE));
+    assert!(matches!(bob.send(old, "x"), Err(crate::DaemonError::Moved(_))));
+    // Carol (new) joins the successor directly from her Welcome.
+    assert_eq!(join_all(&mut carol), vec![next]);
+
+    owner.send(next, "pq now").expect("send on successor");
+    assert!(await_body(&mut bob, next, "pq now"));
+    assert!(await_body(&mut carol, next, "pq now"));
+    bob.send(next, "bob on pq").expect("bob sends");
+    assert!(await_body(&mut owner, next, "bob on pq"));
+}
+
+#[test]
+fn only_the_owner_can_move_a_group_or_point_it_elsewhere() {
+    let owner_w = EthWallet::generate();
+    let url = spawn_ws_relay(owner_w.address());
+    let mut owner = ws_member(&url, owner_w);
+    owner.set_suite_policy(opted_out_policy()).expect("opt out");
+    let old = owner.create_group("deals").expect("create");
+    let bob_w = EthWallet::generate();
+    let bob_addr = bob_w.address();
+    let mut bob = ws_member(&url, bob_w);
+    owner.add_member(old, bob_addr).expect("add");
+    assert_eq!(join_all(&mut bob), vec![old]);
+
+    assert!(matches!(bob.migrate_group_to_pq(old), Err(crate::DaemonError::Rbac(_))));
+    // A member forges a pointer: the owner refuses it and the group does not move.
+    let forged = crate::successor::encode(&crate::successor::SuccessorPointer {
+        group: GroupId([9; 32]),
+        ciphersuite: comms_core::kp_header::PQ_SUITE,
+    });
+    bob.send(old, &forged).expect("bob can send any text");
+    bob.send(old, "after the forgery").expect("send");
+    assert!(await_body(&mut owner, old, "after the forgery"));
+    assert_eq!(owner.group_successor(old), None);
+    assert!(owner
+        .grant_rejections()
+        .iter()
+        .any(|r| r.contains("other than the owner")));
+    owner.send(old, "still here").expect("the group is not moved");
+}
+
+#[test]
+fn an_offboard_moves_the_remaining_roster() {
+    let owner_w = EthWallet::generate();
+    let url = spawn_ws_relay(owner_w.address());
+    let mut owner = ws_member(&url, owner_w);
+    owner.set_suite_policy(opted_out_policy()).expect("opt out");
+    let old = owner.create_group("deals").expect("create");
+    let bob_w = EthWallet::generate();
+    let bob_addr = bob_w.address();
+    let mut bob = ws_member(&url, bob_w);
+    let carol_w = EthWallet::generate();
+    let carol_addr = carol_w.address();
+    let mut carol = ws_member(&url, carol_w);
+    owner.add_member(old, bob_addr).expect("add bob");
+    assert_eq!(join_all(&mut bob), vec![old]);
+    owner.add_member(old, carol_addr).expect("add carol");
+    assert_eq!(join_all(&mut carol), vec![old]);
+
+    owner
+        .set_suite_policy(comms_core::suite_policy::SuitePolicy::default())
+        .expect("PQ default");
+    owner.offboard(old, carol_addr).expect("offboard carol");
+    let next = owner.group_successor(old).expect("moved after the removal");
+    let roster: Vec<_> = owner.roster(next).unwrap().into_iter().map(|(w, _)| w).collect();
+    assert!(roster.contains(&bob_addr) && !roster.contains(&carol_addr));
+    let mut followed = false;
+    for _ in 0..60 {
+        let _ = bob.poll_messages(old);
+        if bob.group_successor(old) == Some(next) && bob.list_groups().iter().any(|(g, _)| *g == next) {
+            followed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(followed);
+    // Carol was removed before the move: she gets no Welcome for the successor.
+    assert!(carol.join_pending().map(|j| j.is_empty()).unwrap_or(true));
+    assert!(!carol.list_groups().iter().any(|(g, _)| *g == next));
+}

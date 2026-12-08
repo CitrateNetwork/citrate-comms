@@ -35,6 +35,7 @@ pub mod names;
 pub mod persist;
 pub mod relay;
 pub mod server;
+pub mod successor;
 
 use relay::{InProcessRelay, LinkStatus, Relay, SessionSigner};
 
@@ -64,6 +65,13 @@ pub enum DaemonError {
     /// after the cutoff, or a suite citrate-comms does not use).
     #[error("{0}")]
     SuitePolicy(#[from] PolicyRefusal),
+    /// L9-WP10: the group moved to a post-quantum successor; use that group (hex id).
+    #[error("this group moved to its post-quantum successor {0}")]
+    Moved(String),
+    /// L9-WP10: the move to the PQ suite cannot happen yet: these members (hex) have no PQ
+    /// KeyPackage on the relay (an older client). The group stays as it is until the cutoff.
+    #[error("moving to the post-quantum suite is blocked: no PQ key package for {0:?}")]
+    MigrationBlocked(Vec<String>),
 }
 
 /// A member of a group as the daemon tracks it: the wallet, the MLS signature pubkey (to map to a
@@ -119,6 +127,9 @@ pub struct AddResult {
     pub member: WalletAddress,
     pub welcome: Vec<u8>,
     pub ratchet_tree: Vec<u8>,
+    /// L9-WP10: set when this add moved the group to its PQ successor (the member, and everyone
+    /// else, was added THERE); the welcome and tree are the successor's.
+    pub moved_to: Option<GroupId>,
 }
 
 /// A decrypted inbound message.
@@ -146,6 +157,8 @@ struct GroupState {
     /// L4-WP05: the epoch this member last re-sent its names in (in memory only), so the
     /// re-send for late joiners goes out at most once per epoch.
     names_sent_epoch: Option<u64>,
+    /// L9-WP10: the PQ group this one moved to. Set once; the group is then read-only here.
+    successor: Option<GroupId>,
 }
 
 impl GroupState {
@@ -174,6 +187,8 @@ pub struct MemberDaemon {
     /// `Some` = snapshot every MLS + registry mutation to an encrypted file and rehydrate
     /// it on startup.
     persist: Option<PersistCtx>,
+    /// L9-WP10: why recent moves to the PQ suite did not happen (bounded by [`GRANT_LOG_CAP`]).
+    migration_log: Vec<String>,
     /// Owner decision 8: the suite policy. New groups are PQ by default (`CITRATE_COMMS_PQ_MLS`
     /// opts out only until the cutoff), a PQ KeyPackage is always published, a classic one only
     /// until the cutoff (`CITRATE_COMMS_CLASSIC_MLS_CUTOFF`), and classic groups are refused from
@@ -546,6 +561,7 @@ impl MemberDaemon {
             now: d_now + 1,
             persist,
             policy,
+            migration_log: Vec::new(),
             grant_log: Vec::new(),
             inbox,
             consumed,
@@ -592,6 +608,7 @@ impl MemberDaemon {
                     })
                     .collect(),
                 names_sent_epoch: None,
+                successor: pg.successor,
             });
         }
         Ok((mls, groups, inbox, consumed))
@@ -616,6 +633,7 @@ impl MemberDaemon {
                 mls_group_id: g.handle.group_id(),
                 name: g.name.clone(),
                 epoch: g.epoch,
+                successor: g.successor,
                 members: g
                     .members
                     .iter()
@@ -819,11 +837,219 @@ impl MemberDaemon {
 
     /// Owner decision 8: whether `gid`'s suite may be used now (send, add, invite).
     fn admit_group_suite(&self, gid: GroupId) -> Result<(), DaemonError> {
-        let cp = self
-            .group_ciphersuite(gid)
+        let g = self
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
             .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
-        self.policy.check_group(cp, wall_ms())?;
+        if let Some(next) = g.successor {
+            return Err(DaemonError::Moved(hex::encode(next.0)));
+        }
+        self.policy.check_group(g.handle.ciphersuite(), wall_ms())?;
         Ok(())
+    }
+
+    /// L9-WP10: the PQ group `gid` moved to, if it moved.
+    pub fn group_successor(&self, gid: GroupId) -> Option<GroupId> {
+        self.groups
+            .iter()
+            .find(|g| g.id == gid)
+            .and_then(|g| g.successor)
+    }
+
+    /// L9-WP10: why recent moves to the PQ suite did not happen (newest last, bounded). In memory.
+    pub fn migration_notes(&self) -> Vec<String> {
+        self.migration_log.clone()
+    }
+
+    /// L9-WP10: whether the next member update of `gid` moves it to the PQ suite: this member owns
+    /// it (GC-2 group context), it has not moved yet, and the policy says so.
+    fn migrates_on_update(&self, gid: GroupId) -> bool {
+        let me = self.wallet.address();
+        self.groups.iter().find(|g| g.id == gid).is_some_and(|g| {
+            g.successor.is_none()
+                && g.handle.owner() == Some(me.0)
+                && self.policy.migrate_on_update(
+                    g.handle.ciphersuite(),
+                    Suite::Pq.codepoint(),
+                    wall_ms(),
+                )
+        })
+    }
+
+    /// L9-WP10: move `gid` to the PQ suite now (the owner only). See [`successor`].
+    pub fn migrate_group_to_pq(&mut self, gid: GroupId) -> Result<GroupId, DaemonError> {
+        self.migrate_inner(gid, None).map(|(next, _)| next)
+    }
+
+    /// Create the PQ successor of `gid` with its roster (plus `joiner`, for an add), Welcome
+    /// everyone into it, carry the roles and names, post the pointer in the old group, and mark the
+    /// old group moved. Before the cutoff every member must have a PQ KeyPackage, or nothing
+    /// changes ([`DaemonError::MigrationBlocked`]); from the cutoff on the members without one are
+    /// left behind and named in [`Self::migration_notes`] (they update and are added again).
+    fn migrate_inner(
+        &mut self,
+        gid: GroupId,
+        joiner: Option<WalletAddress>,
+    ) -> Result<(GroupId, Option<AddResult>), DaemonError> {
+        let me = self.wallet.address();
+        let gi = self
+            .groups
+            .iter()
+            .position(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        if let Some(next) = self.groups[gi].successor {
+            return Err(DaemonError::Moved(hex::encode(next.0)));
+        }
+        if self.groups[gi].handle.owner() != Some(me.0) {
+            return Err(DaemonError::Rbac(
+                "only the group's owner moves it to the post-quantum suite".into(),
+            ));
+        }
+        let pq = Suite::Pq.codepoint();
+        if self.groups[gi].handle.ciphersuite() == pq {
+            return Err(DaemonError::Mls(
+                "the group is already on the post-quantum suite".into(),
+            ));
+        }
+        let mut roster: Vec<MemberInfo> = self.groups[gi]
+            .members
+            .iter()
+            .filter(|m| m.wallet != me)
+            .cloned()
+            .collect();
+        if let Some(j) = joiner {
+            if !roster.iter().any(|m| m.wallet == j) {
+                roster.push(MemberInfo::new(j, Vec::new(), Role::Member));
+            }
+        }
+        // One PQ KeyPackage per member, verified here (the relay is untrusted, CM2-B-A001).
+        let mut kps = Vec::new();
+        let mut missing = Vec::new();
+        for m in &roster {
+            match self.relay.take_key_package_for(&m.wallet, Some(pq)) {
+                Ok(Some(kp)) => {
+                    comms_core::mls::verify_incoming_key_package(&kp, &m.wallet)
+                        .map_err(|e| DaemonError::Mls(e.to_string()))?;
+                    kps.push((m.clone(), kp));
+                }
+                Ok(None) => missing.push(m.wallet),
+                Err(e) => return Err(DaemonError::Relay(e)),
+            }
+        }
+        if !missing.is_empty() {
+            let names: Vec<String> = missing.iter().map(|w| hex::encode(w.0)).collect();
+            if self.policy.classic_allowed(wall_ms())
+                || joiner.is_some_and(|j| missing.contains(&j))
+            {
+                self.note_migration(format!(
+                    "group {} stays on its suite: no PQ key package for {names:?}",
+                    hex::encode(gid.0)
+                ));
+                return Err(DaemonError::MigrationBlocked(names));
+            }
+            self.note_migration(format!(
+                "group {} moved without {names:?} (no PQ key package after the cutoff)",
+                hex::encode(gid.0)
+            ));
+        }
+        // The successor, owned by this member, on the PQ suite.
+        let mut handle = self
+            .mls
+            .create_group_owned_with(me.0, Suite::Pq)
+            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        let next = GroupId(*blake3::hash(&handle.group_id()).as_bytes());
+        let now = self.tick();
+        self.relay
+            .register_group(next, me, now)
+            .map_err(|e| DaemonError::Relay(e.to_string()))?;
+        let owner_info = self.groups[gi]
+            .members
+            .iter()
+            .find(|m| m.wallet == me)
+            .cloned()
+            .unwrap_or_else(|| MemberInfo::new(me, self.mls.sig_pubkey(), Role::Owner));
+        let mut members = vec![owner_info];
+        let mut welcome_out = None;
+        if !kps.is_empty() {
+            let packages: Vec<Vec<u8>> = kps.iter().map(|(_, kp)| kp.key_package.clone()).collect();
+            let out = handle
+                .add_many(&self.mls, &packages)
+                .map_err(|e| DaemonError::Mls(e.to_string()))?;
+            for (m, kp) in &kps {
+                let mut info = m.clone();
+                info.sig_pubkey = kp.mls_sig_pubkey.clone();
+                members.push(info);
+                onboard(
+                    self.relay.as_mut(),
+                    next,
+                    me,
+                    m.wallet,
+                    1,
+                    out.welcome.clone(),
+                    out.ratchet_tree.clone(),
+                    now,
+                )?;
+            }
+            welcome_out = Some((out.welcome, out.ratchet_tree));
+        }
+        let name = self.groups[gi].name.clone();
+        let carried_roles: Vec<(WalletAddress, Role)> = members
+            .iter()
+            .filter(|m| m.wallet != me && m.role != Role::Member)
+            .map(|m| (m.wallet, m.role))
+            .collect();
+        // Roles are re-granted below by signed grants; until then everyone is a Member there.
+        for m in members.iter_mut().filter(|m| m.wallet != me) {
+            m.role = Role::Member;
+        }
+        self.groups.push(GroupState {
+            id: next,
+            name,
+            handle,
+            epoch: if welcome_out.is_some() { 1 } else { 0 },
+            members,
+            names_sent_epoch: None,
+            successor: None,
+        });
+        self.persist_state()?;
+        // The pointer goes out in the old group (the one classic send the cutoff still allows:
+        // it carries no user content), then the old group is read-only here.
+        let pointer = successor::encode(&successor::SuccessorPointer {
+            group: next,
+            ciphersuite: pq,
+        });
+        self.send_unchecked(gid, &pointer)?;
+        self.groups[gi].successor = Some(next);
+        self.persist_state()?;
+        for (w, role) in carried_roles {
+            if let Err(e) = self.grant_role(next, w, role, None) {
+                self.note_migration(format!(
+                    "carrying the role of {} failed: {e}",
+                    hex::encode(w.0)
+                ));
+            }
+        }
+        if let Err(e) = self.maybe_resend_names(next) {
+            eprintln!("member-daemon: sending names to the successor failed: {e}");
+        }
+        let add = match (joiner, welcome_out) {
+            (Some(j), Some((welcome, ratchet_tree))) => Some(AddResult {
+                member: j,
+                welcome,
+                ratchet_tree,
+                moved_to: Some(next),
+            }),
+            _ => None,
+        };
+        Ok((next, add))
+    }
+
+    fn note_migration(&mut self, why: String) {
+        eprintln!("member-daemon: {why}");
+        self.migration_log.push(why);
+        let excess = self.migration_log.len().saturating_sub(GRANT_LOG_CAP);
+        self.migration_log.drain(..excess);
     }
 
     /// L9-WP09: the ciphersuite code point of `gid` (0x0001 classic; this build's PQ code point,
@@ -891,6 +1117,7 @@ impl MemberDaemon {
                 Role::Owner,
             )],
             names_sent_epoch: None,
+            successor: None,
         });
         self.persist_state()?;
         Ok(gid)
@@ -970,7 +1197,14 @@ impl MemberDaemon {
                 rest.push(e);
                 continue;
             }
-            match self.join_with_welcome(e.group_id, &e.ciphertext, String::new()) {
+            // L9-WP10: a successor group keeps the name of the group it replaces.
+            let name = self
+                .groups
+                .iter()
+                .find(|g| g.successor == Some(e.group_id))
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            match self.join_with_welcome(e.group_id, &e.ciphertext, name) {
                 Ok(()) => {
                     self.mark_consumed(&e);
                     joined.push(e.group_id)
@@ -1047,6 +1281,7 @@ impl MemberDaemon {
             epoch,
             members,
             names_sent_epoch: None,
+            successor: None,
         });
         self.persist_state()?;
         Ok(())
@@ -1232,6 +1467,7 @@ impl MemberDaemon {
             epoch: commit_epoch,
             members: member_infos,
             names_sent_epoch: None,
+            successor: None,
         });
         self.persist_state()?;
         Ok(())
@@ -1246,6 +1482,17 @@ impl MemberDaemon {
         member: WalletAddress,
     ) -> Result<AddResult, DaemonError> {
         let owner = self.wallet.address();
+        // L9-WP10 / owner decision 8: the next member update of a classic group moves it to the
+        // PQ suite. If an existing member has no PQ package yet, the add stays classic (until the
+        // cutoff, which `admit_group_suite` enforces below).
+        if self.migrates_on_update(gid) {
+            match self.migrate_inner(gid, Some(member)) {
+                Ok((_, Some(add))) => return Ok(add),
+                Ok((next, None)) => return Err(DaemonError::Moved(hex::encode(next.0))),
+                Err(DaemonError::MigrationBlocked(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         self.admit_group_suite(gid)?;
         let now = self.tick();
         // L9-WP09: a KeyPackage of the group's own suite (a PQ group takes only PQ packages).
@@ -1318,13 +1565,19 @@ impl MemberDaemon {
             member,
             welcome,
             ratchet_tree,
+            moved_to: None,
         })
     }
 
     /// Encrypt `text` to the group and submit it to the members (excluding the owner-sender).
     pub fn send(&mut self, gid: GroupId, text: &str) -> Result<(), DaemonError> {
-        let owner = self.wallet.address();
         self.admit_group_suite(gid)?;
+        self.send_unchecked(gid, text)
+    }
+
+    /// [`Self::send`] without the suite policy and moved checks (the L9-WP10 successor pointer).
+    fn send_unchecked(&mut self, gid: GroupId, text: &str) -> Result<(), DaemonError> {
+        let owner = self.wallet.address();
         let now = self.tick();
         let gi = self
             .groups
@@ -1387,6 +1640,8 @@ impl MemberDaemon {
         let mut window = self.consumed.get(&gid).cloned().unwrap_or_default();
         let mut window_changed = false;
         let mut resend_due = false;
+        // L9-WP10: a successor this poll learned of, with the old group's name.
+        let mut follow: Option<(GroupId, String)> = None;
         {
             let mls = &self.mls;
             let g = self
@@ -1471,6 +1726,30 @@ impl MemberDaemon {
                             }
                             continue;
                         }
+                        // L9-WP10: a successor pointer is applied (or refused), never chat. Only
+                        // the owner in the group context may move the group.
+                        if let Some(parsed) = successor::decode(&body) {
+                            match parsed.and_then(|p| {
+                                if g.handle.owner() != Some(sender.0) {
+                                    Err("a successor pointer from someone other than the owner"
+                                        .into())
+                                } else if p.group == gid {
+                                    Err("a successor pointer to the group itself".into())
+                                } else if g.successor.is_some_and(|s| s != p.group) {
+                                    Err("a second, different successor pointer".into())
+                                } else {
+                                    Ok(p)
+                                }
+                            }) {
+                                Ok(p) => {
+                                    g.successor = Some(p.group);
+                                    follow = Some((p.group, g.name.clone()));
+                                    changed = true;
+                                }
+                                Err(why) => rejected.push(why),
+                            }
+                            continue;
+                        }
                         // L4-WP05: a name is applied (or refused), never shown as chat.
                         if let Some(parsed) = names::decode_name_message(&body) {
                             let now_ms = wall_ms();
@@ -1530,6 +1809,15 @@ impl MemberDaemon {
         if resend_due {
             if let Err(e) = self.maybe_resend_names(gid) {
                 eprintln!("member-daemon: re-sending names after a join failed: {e}");
+            }
+        }
+        // L9-WP10: follow the group to its PQ successor now if its Welcome is already here;
+        // otherwise `join_pending` picks it up later under the old group's name.
+        if let Some((next, name)) = follow {
+            if !self.groups.iter().any(|g| g.id == next) {
+                if let Err(e) = self.join_group(next, name) {
+                    eprintln!("member-daemon: joining the successor group is pending: {e}");
+                }
             }
         }
         match failure {
@@ -1839,6 +2127,15 @@ impl MemberDaemon {
             .offboard(gid, owner, member, remove_commit_env, ratchet_tree, now)
             .map_err(DaemonError::Relay)?;
         self.persist_state()?;
+        // L9-WP10: the removal is done in the old group (it must hold there too); then the next
+        // member update moves the remaining roster to the PQ suite. A blocked move is noted, and
+        // the removal still stands.
+        if self.migrates_on_update(gid) {
+            match self.migrate_inner(gid, None) {
+                Ok(_) | Err(DaemonError::MigrationBlocked(_)) => {}
+                Err(e) => self.note_migration(format!("moving after the removal failed: {e}")),
+            }
+        }
         Ok(())
     }
 
