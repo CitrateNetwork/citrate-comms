@@ -93,12 +93,9 @@ impl Default for SuitePolicy {
 }
 
 fn default_cutoff_ms() -> u64 {
-    match parse_cutoff(DEFAULT_CLASSIC_CUTOFF) {
-        Ok(ms) => ms,
-        // The constant is a valid date (unit-tested); fail closed (cutoff already passed) if a
-        // future edit ever breaks it.
-        Err(_) => 0,
-    }
+    // The constant is a valid date (unit-tested). If a future edit ever breaks it, fail closed:
+    // a cutoff of 0 means the cutoff has already passed.
+    parse_cutoff(DEFAULT_CLASSIC_CUTOFF).unwrap_or_default()
 }
 
 impl SuitePolicy {
@@ -223,7 +220,7 @@ pub fn parse_cutoff(s: &str) -> Result<u64, String> {
 }
 
 fn is_leap(y: u64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
 }
 
 fn days_in_month(y: u64, m: u64) -> u64 {
