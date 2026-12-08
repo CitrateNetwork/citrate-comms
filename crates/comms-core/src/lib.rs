@@ -26,3 +26,5 @@ pub mod store;
 pub mod mls;
 #[cfg(feature = "mls")]
 pub mod mls_suite;
+#[cfg(feature = "mls")]
+pub mod pq_sig;

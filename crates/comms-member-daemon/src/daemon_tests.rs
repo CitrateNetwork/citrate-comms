@@ -1311,3 +1311,64 @@ fn ipc_lists_the_suite_and_successor_and_moves_a_group() {
         other => panic!("expected Groups, got {other:?}"),
     }
 }
+
+// ── Owner decision round 4: PQ groups require an ML-DSA-65 signature on KeyPackages ──
+
+/// A member on an L9-WP09-era client: its PQ KeyPackage has no ML-DSA signature.
+fn publish_unsigned_pq_kp(owner: &mut MemberDaemon, domain: &str, w: &EthWallet) {
+    let m = MlsMember::new(&w.address().0).expect("mls");
+    let signed = m.fresh_key_package_for(Suite::Pq).expect("kp");
+    let bare = comms_core::pq_sig::split(&signed).expect("signed").body.to_vec();
+    let relay = owner.relay_mut();
+    login(relay, w, domain, 2000).expect("login");
+    let sig_pub = m.sig_pubkey();
+    let nonce = relay.issue_challenge(2001).expect("nonce");
+    let pubn = KeyPackagePublication {
+        wallet: w.address(),
+        key_package: bare,
+        mls_sig_pubkey: sig_pub.clone(),
+        binding_attestation: w.sign_binding(&sig_pub, domain, &nonce).to_vec(),
+        nonce,
+        relay_domain: domain.into(),
+    };
+    relay.publish_key_package(pubn, 2001).expect("publish");
+}
+
+#[test]
+fn a_pq_group_refuses_a_member_whose_pq_key_package_has_no_ml_dsa_signature() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    let gid = owner.create_group("deals").expect("create");
+    let old_w = EthWallet::generate();
+    publish_unsigned_pq_kp(&mut owner, domain, &old_w);
+    match owner.add_member(gid, old_w.address()) {
+        Err(DaemonError::Mls(e)) => assert!(e.contains("post-quantum signature"), "{e}"),
+        other => panic!("expected an ML-DSA refusal, got {:?}", other.map(|a| a.member)),
+    }
+    let g = owner.groups.iter().find(|g| g.id == gid).expect("group");
+    assert_eq!((g.epoch, g.members.len()), (0, 1), "nothing changed");
+}
+
+#[test]
+fn a_member_without_ml_dsa_signed_packages_blocks_the_move_before_the_cutoff() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.set_suite_policy(opted_out()).expect("opt out");
+    let gid = owner.create_group("old").expect("create");
+    let old_w = EthWallet::generate();
+    let old_m = publish_classic_only(&mut owner, domain, &old_w);
+    owner.add_member(gid, old_w.address()).expect("classic add");
+    let _ = old_m;
+    // The older member now also publishes an unsigned PQ package (an L9-WP09 client).
+    publish_unsigned_pq_kp(&mut owner, domain, &old_w);
+    owner.set_suite_policy(SuitePolicy::default()).expect("PQ default");
+    assert!(matches!(
+        owner.migrate_group_to_pq(gid),
+        Err(DaemonError::MigrationBlocked(_))
+    ));
+    assert!(owner
+        .migration_notes()
+        .iter()
+        .any(|n| n.contains("refused") && n.contains(&hex::encode(old_w.address().0))));
+    assert_eq!(owner.group_successor(gid), None);
+}
