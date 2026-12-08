@@ -1079,6 +1079,16 @@ impl MemberDaemon {
     /// `owned`: name this member as owner in the group context (GC-2). Always true outside
     /// tests; `false` reproduces a group made before 0.6.0.
     fn create_group_inner(&mut self, name: String, owned: bool) -> Result<GroupId, DaemonError> {
+        // Fail fast, with no MLS state made, while the relay link is known to be down (a redial is
+        // pending): the relay could not register the group, and a PQ group's keys take long enough
+        // to make that an op would otherwise stall the caller (review P3-1).
+        let link = self.relay.link_status();
+        if link.retry_in_secs.is_some() {
+            return Err(DaemonError::Relay(
+                link.last_error
+                    .unwrap_or_else(|| "the relay is not connected".to_string()),
+            ));
+        }
         let suite = if self.policy.new_group_is_pq(wall_ms()) {
             Suite::Pq
         } else {
