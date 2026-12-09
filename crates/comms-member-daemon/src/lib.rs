@@ -25,7 +25,6 @@ use comms_proto::{
 };
 
 use std::path::PathBuf;
-use zeroize::Zeroizing;
 
 pub mod client;
 pub mod frame;
@@ -418,8 +417,8 @@ const INBOX_CAP: usize = 4096;
 /// Where and how the daemon persists its encrypted state.
 struct PersistCtx {
     dir: PathBuf,
-    /// The 32-byte state key, derived from the identity seed and wiped on drop.
-    key: Zeroizing<[u8; 32]>,
+    /// The state keys (CPS-1, and v1 read only), derived from the identity seed, wiped on drop.
+    key: persist::StateKey,
 }
 
 impl MemberDaemon {
