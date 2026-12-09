@@ -174,8 +174,10 @@ pub struct StateKey {
 }
 
 impl StateKey {
-    /// The v1 (GCM-SIV) key: read only, and for tests that write a v1 file.
-    pub fn v1(&self) -> &[u8; 32] {
+    /// The v1 (GCM-SIV) key, for the tests that write a v1 file. Test-only: no caller outside
+    /// this module ever gets raw key bytes.
+    #[cfg(test)]
+    fn v1(&self) -> &[u8; 32] {
         &self.v1
     }
 }
