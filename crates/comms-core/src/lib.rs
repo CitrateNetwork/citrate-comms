@@ -4,6 +4,7 @@
 //! - [`audit`]    — BLAKE3 hash-chained append-only metadata log.
 //! - [`identity`] — SIWE handshake (secp256k1) + nonce store + wallet binding attestation.
 //! - [`mls`]      — OpenMLS group engine (feature `mls`; the relay does NOT enable it).
+//! - [`suite_policy`] — which MLS ciphersuites a group may use, and when (no OpenMLS).
 //!
 //! The server-blind invariant is enforced at the dependency graph: `comms-relay`
 //! depends on this crate with `default-features = false`, so the [`mls`] module —
@@ -16,6 +17,7 @@ pub mod domain;
 pub mod identity;
 pub mod kp_header;
 pub mod rbac;
+pub mod suite_policy;
 
 #[cfg(feature = "store")]
 pub mod store;

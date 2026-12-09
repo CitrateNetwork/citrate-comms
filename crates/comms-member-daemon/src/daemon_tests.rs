@@ -30,7 +30,7 @@ fn owner_adds_a_member_who_sends_a_message_the_owner_decrypts() {
     {
         let relay = owner.relay_mut();
         login(relay, &bob_w, domain, 2000).expect("bob login");
-        publish_kp(relay, &bob_w, &bob_m, domain, 2001).expect("bob kp");
+        publish_current_kps(relay, &bob_w, &bob_m, domain, 2001).expect("bob kp");
     }
 
     // The owner adds bob — real MLS commit + welcome.
@@ -68,13 +68,42 @@ fn owner_adds_a_member_who_sends_a_message_the_owner_decrypts() {
     assert_eq!(msgs[0].group, gid);
 }
 
+/// Publish what a current member publishes (owner decision 8): a classic KeyPackage while classic
+/// groups may be used, then a PQ one.
+fn publish_current_kps(
+    relay: &mut dyn Relay,
+    w: &EthWallet,
+    m: &MlsMember,
+    domain: &str,
+    now: u64,
+) -> Result<(), DaemonError> {
+    let mut n = now;
+    publish_member_kps(relay, w, m, domain, &mut n, &SuitePolicy::default())
+}
+
+/// A policy that opts out of PQ for new groups (allowed only until the cutoff).
+fn opted_out() -> SuitePolicy {
+    SuitePolicy {
+        pq_default: false,
+        ..SuitePolicy::default()
+    }
+}
+
+/// A policy whose classic cutoff has passed.
+fn after_cutoff() -> SuitePolicy {
+    SuitePolicy {
+        pq_default: false,
+        classic_cutoff_ms: 0,
+    }
+}
+
 /// Publish `member_w`'s key package to the owner's relay and add them to `gid` (real MLS).
 fn onboard_member(owner: &mut MemberDaemon, domain: &str, gid: GroupId, member_w: &EthWallet) {
     let m = MlsMember::new(&member_w.address().0).expect("member mls");
     {
         let relay = owner.relay_mut();
         login(relay, member_w, domain, 2000).expect("member login");
-        publish_kp(relay, member_w, &m, domain, 2001).expect("member kp");
+        publish_current_kps(relay, member_w, &m, domain, 2001).expect("member kp");
     }
     owner.add_member(gid, member_w.address()).expect("add member");
 }
@@ -587,7 +616,7 @@ fn onboard_and_join(
     {
         let relay = owner.relay_mut();
         login(relay, w, domain, 2000).expect("member login");
-        publish_kp(relay, w, &m, domain, 2001).expect("member kp");
+        publish_current_kps(relay, w, &m, domain, 2001).expect("member kp");
     }
     let add = owner.add_member(gid, w.address()).expect("add member");
     let g = m.join(&add.welcome, &add.ratchet_tree).expect("member joins");
@@ -882,14 +911,101 @@ fn name_stamps_survive_restart() {
     assert_eq!(nick_stamp.map(|s| s.by), Some(owner_addr));
 }
 
-// ── L9-WP09 part 2b: PQ groups behind CITRATE_COMMS_PQ_MLS ──
+// ── L9-WP09 part 2b: PQ groups; owner decision 8 made them the default ──
 
 #[test]
-fn characterize_groups_are_classic_without_the_pq_flag() {
+fn groups_are_pq_by_default() {
     let mut d = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon up");
-    assert!(!d.pq_mls(), "off by default");
+    assert!(d.pq_mls(), "PQ is the default (owner decision 8)");
     let gid = d.create_group("deals").expect("create");
-    assert_eq!(d.group_ciphersuite(gid), Some(0x0001));
+    assert_eq!(d.group_ciphersuite(gid), Some(comms_core::kp_header::PQ_SUITE));
+}
+
+#[test]
+fn an_opted_out_daemon_makes_classic_groups_only_until_the_cutoff() {
+    let mut d = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon up");
+    d.set_suite_policy(opted_out()).expect("opt out");
+    assert!(!d.pq_mls());
+    let classic = d.create_group("old").expect("create");
+    assert_eq!(d.group_ciphersuite(classic), Some(0x0001));
+    d.set_suite_policy(after_cutoff()).expect("cutoff passed");
+    assert!(d.pq_mls(), "from the cutoff on every new group is PQ");
+    let pq = d.create_group("new").expect("create");
+    assert_eq!(d.group_ciphersuite(pq), Some(comms_core::kp_header::PQ_SUITE));
+}
+
+#[test]
+fn the_cutoff_cannot_be_pushed_past_the_compiled_default() {
+    let mut d = MemberDaemon::new(EthWallet::generate(), "relay.test", 1000).expect("daemon up");
+    let later = SuitePolicy {
+        classic_cutoff_ms: SuitePolicy::default().classic_cutoff_ms + 1,
+        ..SuitePolicy::default()
+    };
+    assert!(d.set_suite_policy(later).is_err());
+    assert_eq!(d.suite_policy(), SuitePolicy::default());
+}
+
+#[test]
+fn a_current_member_publishes_classic_and_pq_key_packages_until_the_cutoff_then_pq_only() {
+    let domain = "relay.test";
+    let mut d = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("daemon up");
+    let me = d.owner();
+    // Start-up published both.
+    let pq = d
+        .relay_mut()
+        .take_key_package_for(&me, Some(comms_core::kp_header::PQ_SUITE))
+        .expect("relay")
+        .expect("a PQ package at start-up");
+    assert_eq!(comms_core::kp_header::suite_of(&pq.key_package), Some(comms_core::kp_header::PQ_SUITE));
+    assert!(d.relay_mut().take_key_package(&me).expect("relay").is_some(), "and a classic one");
+    // After the cutoff a member publishes only the PQ package.
+    let w = EthWallet::generate();
+    let m = MlsMember::new(&w.address().0).expect("mls");
+    let mut n = 3000;
+    {
+        let relay = d.relay_mut();
+        login(relay, &w, domain, 2000).expect("login");
+        publish_member_kps(relay, &w, &m, domain, &mut n, &after_cutoff()).expect("publish");
+        assert!(relay.take_key_package(&w.address()).expect("relay").is_none(), "no classic package");
+        assert!(relay
+            .take_key_package_for(&w.address(), Some(comms_core::kp_header::PQ_SUITE))
+            .expect("relay")
+            .is_some());
+    }
+}
+
+#[test]
+fn after_the_cutoff_a_classic_group_refuses_send_add_and_invite_but_pq_groups_work() {
+    let domain = "relay.test";
+    let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.set_suite_policy(opted_out()).expect("opt out");
+    let classic = owner.create_group("old").expect("create");
+    let bob_w = EthWallet::generate();
+    onboard_member(&mut owner, domain, classic, &bob_w);
+    owner.send(classic, "before the cutoff").expect("classic still allowed");
+
+    owner.set_suite_policy(after_cutoff()).expect("cutoff passed");
+    let refused = |r: Result<(), DaemonError>| match r {
+        Err(DaemonError::SuitePolicy(PolicyRefusal::ClassicAfterCutoff { cutoff_ms: 0 })) => {}
+        other => panic!("must be refused by the cutoff, got {other:?}"),
+    };
+    refused(owner.send(classic, "after the cutoff"));
+    refused(owner.publish_invite(classic, [7; 32], u64::MAX));
+    let carol_w = EthWallet::generate();
+    let carol_m = MlsMember::new(&carol_w.address().0).expect("carol mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &carol_w, domain, 2000).expect("carol login");
+        publish_current_kps(relay, &carol_w, &carol_m, domain, 2001).expect("carol kp");
+    }
+    refused(owner.add_member(classic, carol_w.address()).map(|_| ()));
+    let g = owner.groups.iter().find(|g| g.id == classic).expect("group kept");
+    assert_eq!(g.members.len(), 2, "nothing changed in the refused group");
+
+    // A PQ group is unaffected.
+    let pq = owner.create_group("new").expect("create");
+    owner.add_member(pq, carol_w.address()).expect("PQ add");
+    owner.send(pq, "pq after the cutoff").expect("PQ send");
 }
 
 #[test]
@@ -967,6 +1083,7 @@ fn a_classic_group_of_a_pq_owner_still_takes_classic_packages() {
     // Groups created before the flag was turned on stay classic and keep working.
     let domain = "relay.test";
     let mut owner = MemberDaemon::new(EthWallet::generate(), domain, 1000).expect("owner up");
+    owner.set_suite_policy(opted_out()).expect("opt out");
     let old = owner.create_group("old").expect("create");
     owner.enable_pq_mls().expect("pq on");
     let bob_w = EthWallet::generate();
@@ -994,7 +1111,7 @@ fn turning_pq_on_publishes_a_pq_key_package() {
         .take_key_package_for(&me, Some(comms_core::kp_header::PQ_SUITE))
         .expect("relay")
         .expect("a PQ package was published");
-    assert_eq!(comms_core::kp_header::suite_of(&pq.key_package), Some(0x004E));
+    assert_eq!(comms_core::kp_header::suite_of(&pq.key_package), Some(comms_core::kp_header::PQ_SUITE));
 }
 
 #[test]

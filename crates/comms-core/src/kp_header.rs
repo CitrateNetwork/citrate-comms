@@ -10,8 +10,11 @@
 /// MLS 1.0 (`mls10`).
 pub const MLS10: u16 = 0x0001;
 
-/// The PQ ciphersuite codepoint (`mls_suite::Suite::Pq`): X-Wing, AES-256-GCM, SHA-384, Ed25519.
-pub const PQ_SUITE: u16 = 0x004E;
+/// The PQ ciphersuite code point this build's OpenMLS puts on the wire (`mls_suite::Suite::Pq`):
+/// X-Wing, AES-256-GCM, SHA-384, Ed25519. OpenMLS 0.9 uses the provisional 0x004E; the IETF code
+/// point of the same suite is [`crate::suite_policy::IETF_PQ_SUITE`] (0x0011). Use
+/// [`crate::suite_policy::is_pq`] to ask whether a package is PQ at all.
+pub const PQ_SUITE: u16 = crate::suite_policy::PROVISIONAL_PQ_SUITE;
 
 /// The suite of `key_package`, or `None` when it does not start with an MLS 1.0 header.
 pub fn suite_of(key_package: &[u8]) -> Option<u16> {

@@ -40,7 +40,9 @@ fn only_the_two_suites_are_accepted() {
     assert_eq!(mls_suite::from_codepoint(0x0001).unwrap(), Suite::Classic);
     assert_eq!(mls_suite::from_codepoint(0x004E).unwrap(), Suite::Pq);
     // X-Wing with ChaCha20 (0x004D), the other classic suites and unknown values are refused.
-    for other in [0x0002u16, 0x0003, 0x004D, 0x004F, 0x0051, 0xF042, 0xFFFF, 0] {
+    for other in [
+        0x0002u16, 0x0003, 0x0010, 0x004D, 0x004F, 0x0051, 0xF042, 0xFFFF, 0,
+    ] {
         match mls_suite::from_codepoint(other) {
             Err(MlsError::UnsupportedSuite(v)) => assert_eq!(v, other),
             r => panic!("{other:#06x} must be refused, got {r:?}"),
@@ -49,9 +51,10 @@ fn only_the_two_suites_are_accepted() {
 }
 
 #[test]
-fn pq_flag_is_strict_and_off_by_default() {
-    assert_eq!(mls_suite::pq_mls_enabled(None), Ok(false));
-    assert_eq!(mls_suite::pq_mls_enabled(Some("")), Ok(false));
+fn pq_flag_is_strict_and_on_by_default() {
+    // Owner decision 8 (2026-12-08): PQ is the default for new groups.
+    assert_eq!(mls_suite::pq_mls_enabled(None), Ok(true));
+    assert_eq!(mls_suite::pq_mls_enabled(Some("")), Ok(true));
     assert_eq!(mls_suite::pq_mls_enabled(Some("0")), Ok(false));
     assert_eq!(mls_suite::pq_mls_enabled(Some("1")), Ok(true));
     let e = mls_suite::pq_mls_enabled(Some("yes")).unwrap_err();
@@ -177,4 +180,26 @@ fn a_real_key_package_header_names_its_suite() {
     assert_eq!(comms_core::kp_header::suite_of(&classic), Some(0x0001));
     assert_eq!(comms_core::kp_header::suite_of(&pq), Some(0x004E));
     assert_eq!(comms_core::kp_header::PQ_SUITE, Suite::Pq.codepoint());
+}
+
+#[test]
+fn the_ietf_code_point_is_recognized_even_where_openmls_lacks_it() {
+    use comms_core::suite_policy::{IETF_PQ_SUITE, PROVISIONAL_PQ_SUITE};
+    // The wire code point of this build is one of the two PQ code points.
+    let wire = Suite::Pq.codepoint();
+    assert!(
+        wire == IETF_PQ_SUITE || wire == PROVISIONAL_PQ_SUITE,
+        "{wire:#06x}"
+    );
+    assert_eq!(comms_core::kp_header::PQ_SUITE, wire);
+    // The other PQ code point is recognized (not "unsupported"), but this build cannot run it.
+    let other = if wire == IETF_PQ_SUITE {
+        PROVISIONAL_PQ_SUITE
+    } else {
+        IETF_PQ_SUITE
+    };
+    match mls_suite::from_codepoint(other) {
+        Err(MlsError::SuiteNotInThisBuild(v)) => assert_eq!(v, other),
+        r => panic!("{other:#06x} must be recognized but not built, got {r:?}"),
+    }
 }

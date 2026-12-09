@@ -134,3 +134,29 @@ fn characterize_opaque_packages_still_go_to_classic_takes() {
         vec![7; 64]
     );
 }
+
+#[test]
+fn ietf_and_provisional_pq_packages_never_mix_and_never_go_to_classic_takes() {
+    // Owner decision 8: the IETF code point 0x0011 and the provisional 0x004E are the same suite
+    // under two code points; OpenMLS refuses a package of the other one, so the relay keeps them
+    // apart, and a classic take hands out neither.
+    use comms_core::suite_policy::{IETF_PQ_SUITE, PROVISIONAL_PQ_SUITE};
+    let owner = EthWallet::generate();
+    let bob = EthWallet::generate();
+    let mut relay = relay_with(&owner);
+    login(&mut relay, &bob);
+    publish(&mut relay, &bob, kp_bytes(IETF_PQ_SUITE, 1), 1);
+    publish(&mut relay, &bob, kp_bytes(PROVISIONAL_PQ_SUITE, 2), 2);
+    assert!(relay.take_key_package(&bob.address()).is_none());
+    let ietf = relay
+        .take_key_package_for(&bob.address(), Some(IETF_PQ_SUITE))
+        .expect("0x0011 package");
+    assert_eq!(kp_header::suite_of(&ietf.key_package), Some(0x0011));
+    assert!(relay
+        .take_key_package_for(&bob.address(), Some(IETF_PQ_SUITE))
+        .is_none());
+    let prov = relay
+        .take_key_package_for(&bob.address(), Some(PROVISIONAL_PQ_SUITE))
+        .expect("0x004E package");
+    assert_eq!(kp_header::suite_of(&prov.key_package), Some(0x004E));
+}

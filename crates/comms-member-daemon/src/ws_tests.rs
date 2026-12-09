@@ -1422,3 +1422,103 @@ fn backoff_waits_are_full_jitter_under_the_ceiling() {
     assert_eq!(jittered(c, 640), c);
     assert_eq!(jittered(Duration::ZERO, 99), Duration::ZERO);
 }
+
+// ── Owner decision 8: PQ by default, classic refused after the cutoff, mixed versions ──
+
+#[test]
+fn two_default_daemons_talk_on_the_pq_suite() {
+    let owner_w = EthWallet::generate();
+    let url = spawn_ws_relay(owner_w.address());
+    let mut owner = ws_member(&url, owner_w);
+    let gid = owner.create_group("deals").expect("create");
+    assert_eq!(owner.group_ciphersuite(gid), Some(comms_core::kp_header::PQ_SUITE));
+    let bob_w = EthWallet::generate();
+    let bob_addr = bob_w.address();
+    let mut bob = ws_member(&url, bob_w);
+    owner.add_member(gid, bob_addr).expect("add bob by his PQ package");
+    let mut joined = Vec::new();
+    for _ in 0..60 {
+        joined = bob.join_pending().expect("join");
+        if !joined.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(joined, vec![gid]);
+    assert_eq!(bob.group_ciphersuite(gid), Some(comms_core::kp_header::PQ_SUITE));
+    owner.send(gid, "pq hello").expect("send");
+    assert!(await_body(&mut bob, gid, "pq hello"));
+}
+
+#[test]
+fn an_older_admin_can_still_add_a_current_member_to_a_classic_group_before_the_cutoff() {
+    // Mixed versions: the admin has not moved to PQ yet (opted out); the member is current and
+    // publishes both packages, so the admin's classic take finds the classic one.
+    let owner_w = EthWallet::generate();
+    let url = spawn_ws_relay(owner_w.address());
+    let mut owner = ws_member(&url, owner_w);
+    owner
+        .set_suite_policy(comms_core::suite_policy::SuitePolicy {
+            pq_default: false,
+            ..Default::default()
+        })
+        .expect("opt out");
+    let gid = owner.create_group("old").expect("create");
+    assert_eq!(owner.group_ciphersuite(gid), Some(0x0001));
+    let bob_w = EthWallet::generate();
+    let bob_addr = bob_w.address();
+    let mut bob = ws_member(&url, bob_w);
+    owner.add_member(gid, bob_addr).expect("classic add");
+    let mut joined = Vec::new();
+    for _ in 0..60 {
+        joined = bob.join_pending().expect("join");
+        if !joined.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(joined, vec![gid]);
+    assert_eq!(bob.group_ciphersuite(gid), Some(0x0001));
+}
+
+#[test]
+fn after_the_cutoff_a_member_refuses_to_join_a_classic_group() {
+    let owner_w = EthWallet::generate();
+    let url = spawn_ws_relay(owner_w.address());
+    let mut owner = ws_member(&url, owner_w);
+    owner
+        .set_suite_policy(comms_core::suite_policy::SuitePolicy {
+            pq_default: false,
+            ..Default::default()
+        })
+        .expect("opt out");
+    let gid = owner.create_group("old").expect("create");
+    let bob_w = EthWallet::generate();
+    let bob_addr = bob_w.address();
+    let mut bob = ws_member(&url, bob_w);
+    // Bob's clock has passed the cutoff (the admin's has not).
+    bob.set_suite_policy(comms_core::suite_policy::SuitePolicy {
+        pq_default: true,
+        classic_cutoff_ms: 0,
+    })
+    .expect("cutoff passed");
+    owner.add_member(gid, bob_addr).expect("the admin still adds");
+    let mut refused = None;
+    for _ in 0..60 {
+        match bob.join_pending() {
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+            Ok(j) => assert!(j.is_empty(), "bob must not join a classic group: {j:?}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    match refused {
+        Some(crate::DaemonError::SuitePolicy(
+            comms_core::suite_policy::PolicyRefusal::ClassicAfterCutoff { .. },
+        )) => {}
+        other => panic!("expected a cutoff refusal, got {other:?}"),
+    }
+    assert!(bob.list_groups().is_empty());
+}

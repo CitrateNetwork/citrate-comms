@@ -662,18 +662,20 @@ impl DeliveryService {
 
     /// L9-WP09: consume the oldest KeyPackage of `suite` for `wallet`. `None` is a classic take:
     /// the oldest package that is not a PQ one (packages that are not MLS headers count as
-    /// classic, as before). `Some(PQ_SUITE)` takes only PQ packages; any other suite gets none.
-    /// The suite comes from the package's fixed TLS header ([`comms_core::kp_header`]); the relay
-    /// still links no MLS.
+    /// classic, as before). `Some(s)` for a PQ code point (the IETF 0x0011 or the provisional
+    /// 0x004E, [`comms_core::suite_policy::is_pq`]) takes only packages of exactly `s`, so the
+    /// two never mix; any other suite gets none. The suite comes from the package's fixed TLS
+    /// header ([`comms_core::kp_header`]); the relay still links no MLS.
     pub fn take_key_package_for(
         &mut self,
         wallet: &WalletAddress,
         suite: Option<u16>,
     ) -> Option<KeyPackagePublication> {
-        use comms_core::kp_header::{suite_of, PQ_SUITE};
+        use comms_core::kp_header::suite_of;
+        use comms_core::suite_policy::is_pq;
         let wanted = |p: &KeyPackagePublication| match suite {
-            None => suite_of(&p.key_package) != Some(PQ_SUITE),
-            Some(PQ_SUITE) => suite_of(&p.key_package) == Some(PQ_SUITE),
+            None => !suite_of(&p.key_package).is_some_and(is_pq),
+            Some(s) if is_pq(s) => suite_of(&p.key_package) == Some(s),
             Some(_) => false,
         };
         let popped = self.key_packages.get_mut(wallet).and_then(|q| {
