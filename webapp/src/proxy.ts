@@ -12,17 +12,32 @@
  *
  * The authority's id_token lives ~1 hour. Without refresh, every server-rendered
  * page and API call starts failing auth after an hour and bounces to /auth. This
- * proxy fixes that: when the id_token is missing or about to expire AND a refresh
- * token is present, it calls the token endpoint, then
- *   1. FORWARDS the new id_token onto the request headers so the CURRENT request's
- *      page/route sees a valid session (no one-request bounce), and
+ * proxy fixes that: when the id_token is missing or about to expire (or its ML-DSA-65
+ * signature halves are missing) AND a refresh token is present, it calls the token
+ * endpoint, VERIFIES the new id_token with its `citrate_pq_sig` (CONSUMER-VERIFIERS: RS256
+ * AND ML-DSA-65 under the pinned key, then iss/aud/exp), then
+ *   1. FORWARDS the new id_token and its signature halves onto the request headers so the
+ *      CURRENT request's page/route sees a valid session (no one-request bounce), and
  *   2. SETS the rotated cookies on the response so the browser updates.
- * Any failure passes through untouched — verifySession remains the hard gate.
+ * Any failure (a missing or failing signature included) passes through untouched and
+ * forwards nothing new — verifySession remains the hard gate. Runs on the Node runtime
+ * (Next 16 proxy), which the node:crypto ML-DSA-65 verify needs.
  *
  * Runs on app + API routes (not static assets, not prefetches, not the auth flow).
  */
 import { NextResponse, type NextRequest } from "next/server";
-import { ID_COOKIE, ACCESS_COOKIE, REFRESH_COOKIE, REFRESH_MAX_AGE, serializeAuthCookie } from "@/lib/auth/cookies";
+import {
+  ID_COOKIE,
+  ACCESS_COOKIE,
+  REFRESH_COOKIE,
+  REFRESH_MAX_AGE,
+  PQ_COOKIE_0,
+  PQ_COOKIE_1,
+  serializeAuthCookie,
+  pqSigCookies,
+  splitPqSig,
+} from "@/lib/auth/cookies";
+import { identityConfig, logIdentityRefusal, verifyIdentityToken } from "@/lib/auth/identity-token";
 import { buildCsp, newNonce } from "@/lib/security/csp";
 import { isForgedMutation, isUnsafeBodyType } from "@/lib/security/csrf";
 
@@ -76,7 +91,9 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
 
   const id = request.cookies.get(ID_COOKIE)?.value;
   const expMs = jwtExpMs(id);
-  const needsRefresh = !id || expMs === null || expMs - Date.now() < REFRESH_SKEW_MS;
+  // A session set before dual-signed tokens has no signature halves: renew it too.
+  const hasSig = Boolean(request.cookies.get(PQ_COOKIE_0)?.value && request.cookies.get(PQ_COOKIE_1)?.value);
+  const needsRefresh = !id || !hasSig || expMs === null || expMs - Date.now() < REFRESH_SKEW_MS;
   if (!needsRefresh) return pass();
 
   const issuer = (process.env.OIDC_ISSUER || process.env.NEXT_PUBLIC_OIDC_ISSUER || "").replace(/\/$/, "");
@@ -91,13 +108,31 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
       cache: "no-store",
     });
     if (!r.ok) return pass();
-    const j = (await r.json()) as { id_token?: string; access_token?: string; refresh_token?: string };
+    const j = (await r.json()) as {
+      id_token?: string;
+      citrate_pq_sig?: string;
+      access_token?: string;
+      refresh_token?: string;
+    };
     if (!j.id_token) return pass();
+    // CONSUMER-VERIFIERS: forward nothing that does not verify under both signatures.
+    const cfg = identityConfig();
+    if (!cfg) return pass();
+    try {
+      await verifyIdentityToken(j.id_token, j.citrate_pq_sig, cfg);
+    } catch (e) {
+      logIdentityRefusal("refresh", e);
+      return pass();
+    }
+    const pqSig = j.citrate_pq_sig as string; // verified above
+    const [pq0, pq1] = splitPqSig(pqSig);
 
     // Forward the new id_token onto THIS request so the page/route sees a fresh session.
     const jar = new Map<string, string>();
     for (const c of request.cookies.getAll()) jar.set(c.name, c.value);
     jar.set(ID_COOKIE, j.id_token);
+    jar.set(PQ_COOKIE_0, pq0);
+    jar.set(PQ_COOKIE_1, pq1);
     if (j.refresh_token) jar.set(REFRESH_COOKIE, j.refresh_token);
     if (j.access_token) jar.set(ACCESS_COOKIE, j.access_token);
     const requestHeaders = new Headers(baseHeaders);
@@ -110,6 +145,7 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
 
     const response = withCsp(NextResponse.next({ request: { headers: requestHeaders } }));
     response.headers.append("set-cookie", serializeAuthCookie(ID_COOKIE, j.id_token, ID_TTL));
+    for (const c of pqSigCookies(pqSig, ID_TTL)) response.headers.append("set-cookie", c);
     if (j.refresh_token) response.headers.append("set-cookie", serializeAuthCookie(REFRESH_COOKIE, j.refresh_token, REFRESH_MAX_AGE));
     if (j.access_token) response.headers.append("set-cookie", serializeAuthCookie(ACCESS_COOKIE, j.access_token, ID_TTL));
     return response;
