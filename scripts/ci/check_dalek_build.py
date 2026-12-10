@@ -4,8 +4,12 @@ repo really builds and look at what came out.
 
 check_dalek_backend.sh reads the repo's build files. This check reads the
 build itself: it compiles every curve25519-dalek 4.x row of Cargo.lock with
-the repo's own rust-toolchain.toml, .cargo config and the job's environment
-(nothing is overridden), then fails when
+the repo's own rust-toolchain.toml, .cargo config and the job's environment,
+with one override: CARGO_PROFILE_RELEASE_LTO=false for this build only. The
+workspace release profile uses fat LTO (#97), and an LTO rlib is LLVM bitcode
+that objdump and nm cannot read; the backend and cfg(nightly) are decided when
+curve25519-dalek itself compiles, before LTO, so the non-LTO rlib carries the
+same backend code. It then fails when
 
 1. the crate's build script reported cfg(nightly), or a backend other than
    serial, fiat or simd (cargo's build-script-executed message);
