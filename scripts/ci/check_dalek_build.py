@@ -60,6 +60,11 @@ def build(version: str, extra_env: dict[str, str], target_dir: Path | None) -> t
     env.update(extra_env)
     if target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(target_dir)
+    # The workspace release profile uses fat LTO (comms-member-daemon size budget), and with LTO on
+    # cargo writes dependency rlibs as LLVM bitcode, which objdump and nm cannot read (the check then
+    # fails closed as blind). The backend and cfg(nightly) are fixed when curve25519-dalek itself
+    # compiles, before any LTO, so this build turns LTO off for itself only.
+    env["CARGO_PROFILE_RELEASE_LTO"] = "false"
     cmd = ["cargo", "build", "--locked", "--release", "-p", f"curve25519-dalek@{version}", "--message-format=json"]
     out = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
     if out.returncode != 0:
