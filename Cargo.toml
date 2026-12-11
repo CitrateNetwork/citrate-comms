@@ -48,6 +48,12 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 # long-lived per-CF key a random-nonce GCM collision (birthday-bound ~2^32 writes)
 # would leak keystream+GHASH; AES-256-GCM-SIV degrades only to revealing equality.
 aes-gcm-siv = "0.11"
+# L9-WP12 part 2: CPS-1 (HKDF-SHA-256 + AES-256-GCM, citrate-pqc `sym`) for the member daemon's
+# state at rest. Same revision as the relay store's adoption (L9-WP11); kem, envelope, sym and
+# channel are always on, `sig`/`sign`/`hazmat` stay off. Rule 12: [[drift]] row in
+# citrate-federation manifest.toml (consumer citrate-comms, file Cargo.toml).
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "2091bc9a2043cb6ac51d7e7778c80ccb221105b4", default-features = false }
+hkdf = "0.12"
 sha2 = "0.10"
 sha3 = "0.10"
 blake3 = "1.5"
@@ -79,3 +85,14 @@ axum = "0.7"
 keyring = "3"
 # UI
 slint = { version = "1.16", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "accessibility", "std"] }
+
+# The shipped comms-member-daemon (citrate-core pins `cargo build --release --locked -p comms-member-daemon`
+# per target and gates its size in release/budgets.json). With the PQ MLS default and CPS-1 state at
+# rest (250d1fc2) the macOS binary reached 14.3 MB against Core's 13.0 MB budget. Fat LTO, one codegen
+# unit and stripped symbols (the citrate-node-agent #19 fix); panic stays unwind (tokio task isolation)
+# and opt-level stays 3. Applies to every release binary of the workspace (the relay too).
+# crates/comms-member-daemon/tests/release_profile.rs fails if a setting leaves.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

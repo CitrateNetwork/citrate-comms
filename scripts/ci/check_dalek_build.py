@@ -4,8 +4,12 @@ repo really builds and look at what came out.
 
 check_dalek_backend.sh reads the repo's build files. This check reads the
 build itself: it compiles every curve25519-dalek 4.x row of Cargo.lock with
-the repo's own rust-toolchain.toml, .cargo config and the job's environment
-(nothing is overridden), then fails when
+the repo's own rust-toolchain.toml, .cargo config and the job's environment,
+with one override: CARGO_PROFILE_RELEASE_LTO=false for this build only. The
+workspace release profile uses fat LTO (#97), and an LTO rlib is LLVM bitcode
+that objdump and nm cannot read; the backend and cfg(nightly) are decided when
+curve25519-dalek itself compiles, before LTO, so the non-LTO rlib carries the
+same backend code. It then fails when
 
 1. the crate's build script reported cfg(nightly), or a backend other than
    serial, fiat or simd (cargo's build-script-executed message);
@@ -60,6 +64,11 @@ def build(version: str, extra_env: dict[str, str], target_dir: Path | None) -> t
     env.update(extra_env)
     if target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(target_dir)
+    # The workspace release profile uses fat LTO (comms-member-daemon size budget), and with LTO on
+    # cargo writes dependency rlibs as LLVM bitcode, which objdump and nm cannot read (the check then
+    # fails closed as blind). The backend and cfg(nightly) are fixed when curve25519-dalek itself
+    # compiles, before any LTO, so this build turns LTO off for itself only.
+    env["CARGO_PROFILE_RELEASE_LTO"] = "false"
     cmd = ["cargo", "build", "--locked", "--release", "-p", f"curve25519-dalek@{version}", "--message-format=json"]
     out = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
     if out.returncode != 0:
