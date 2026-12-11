@@ -8,18 +8,22 @@
 //!
 //! ## Security
 //!
-//! * **Never plaintext.** The whole snapshot is sealed with AES-256-GCM-SIV
-//!   (RFC 8452, nonce-misuse-resistant), a fresh random 96-bit nonce prepended to
-//!   the ciphertext, and a mandatory AAD (a version/context string) that binds the
-//!   blob to this format and rejects cross-context reuse.
-//! * **Key.** 32 bytes derived from the daemon's identity seed via
-//!   `blake3::derive_key` under a fixed context string, kept `Zeroizing`. The seed is
-//!   the sole identity anchor (it already survives restarts); the state key is a pure
-//!   function of it, so no new long-term secret is introduced.
+//! * **Never plaintext.** Every write seals the whole snapshot as one **CPS-1** value
+//!   (`citrate_pqc::sym`, L9-WP12 part 2): `"CPS1" | 0x01 | salt(32) | nonce(12) | ct | tag`,
+//!   a per-value AES-256-GCM key from HKDF-SHA-256 over a fresh 256-bit salt, and a
+//!   mandatory AAD ([`AEAD_AAD_V2`]) that binds the blob to this format. NIST-approved
+//!   primitives only (SP 800-38D, SP 800-56C / RFC 5869).
+//! * **Key.** 32 bytes derived from the daemon's identity seed with HKDF-SHA-256 under
+//!   [`KDF_INFO_V2`], kept wiped on drop. The seed is the sole identity anchor (it already
+//!   survives restarts); the state key is a pure function of it, so no new long-term
+//!   secret is introduced.
+//! * **Older files.** A file written before part 2 (format v1: AES-256-GCM-SIV under a
+//!   `blake3::derive_key` key, `nonce(12) | ct`) still opens, read only; the next save
+//!   rewrites it as CPS-1. Nothing new is ever written in the v1 format.
 //! * **Fail-closed.** A present-but-undecryptable/corrupt state file is a hard error
 //!   at startup (wrong seed, truncation, tamper) — the daemon must NOT silently start
 //!   empty and lose the operator's groups.
-//! * **Pure Rust.** AES-GCM-SIV + BLAKE3 + getrandom + ciborium only — no RocksDB,
+//! * **Pure Rust.** CPS-1 (aes-gcm + hkdf + sha2) for writes, AES-GCM-SIV + BLAKE3 to read v1, getrandom and ciborium — no RocksDB,
 //!   no C deps — so the daemon keeps cross-compiling to `x86_64-pc-windows-*`.
 //!
 //! This does not alter the CM2-B-A009 zeroization residual: the live OpenMLS heap
@@ -39,9 +43,16 @@ use zeroize::Zeroizing;
 /// State file basename inside the state directory.
 pub const STATE_FILE_NAME: &str = "mls-state.bin";
 
-/// KDF context that binds the state key to this exact use of the seed.
+/// v1 (read only): the BLAKE3 KDF context that bound the old state key to the seed.
 const KDF_CONTEXT: &str = "citrate-comms daemon mls-state v1";
 
+/// v2: the HKDF-SHA-256 info that binds the state key to this exact use of the seed.
+pub const KDF_INFO_V2: &[u8] = b"citrate-comms daemon mls-state v2";
+
+/// v2: the CPS-1 associated data of every state file.
+pub const AEAD_AAD_V2: &[u8] = b"citrate-comms daemon mls-state v2";
+
+/// v1 (read only): the AEAD associated data of a GCM-SIV state file.
 /// Mandatory AEAD associated data — a version/context tag. Present on every seal and
 /// required on every open, so a blob from another context/version fails to decrypt.
 const AEAD_AAD: &[u8] = b"citrate-comms daemon mls-state v1";
@@ -155,10 +166,59 @@ impl StateFile {
     }
 }
 
-/// Derive the 32-byte state key from the identity seed. Pure function of the seed,
-/// domain-separated by [`KDF_CONTEXT`]; kept `Zeroizing`.
-pub fn derive_state_key(seed: &[u8]) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(blake3::derive_key(KDF_CONTEXT, seed))
+/// The state keys derived from the identity seed: the CPS-1 key every write uses, and the v1
+/// key, kept only to open a file written before L9-WP12 part 2. Both are wiped on drop.
+pub struct StateKey {
+    cps1: citrate_pqc::sym::SymKey,
+    v1: Zeroizing<[u8; 32]>,
+}
+
+impl StateKey {
+    /// The v1 (GCM-SIV) key, for the tests that write a v1 file. Test-only: no caller outside
+    /// this module ever gets raw key bytes.
+    #[cfg(test)]
+    fn v1(&self) -> &[u8; 32] {
+        &self.v1
+    }
+}
+
+impl std::fmt::Debug for StateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StateKey(<redacted>)")
+    }
+}
+
+/// Derive the state keys from the identity seed. Pure functions of the seed: the CPS-1 key is
+/// HKDF-SHA-256(ikm = seed, no salt, info = [`KDF_INFO_V2`]); the v1 key is BLAKE3
+/// `derive_key` under [`KDF_CONTEXT`] as before.
+pub fn derive_state_key(seed: &[u8]) -> StateKey {
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<sha2::Sha256>::new(None, seed)
+        .expand(KDF_INFO_V2, &mut okm[..])
+        .expect("32 bytes is a valid HKDF-SHA-256 output length");
+    let cps1 = citrate_pqc::sym::SymKey::from_bytes(&okm[..])
+        .expect("an HKDF output of 32 bytes is a valid key");
+    StateKey {
+        cps1,
+        v1: Zeroizing::new(blake3::derive_key(KDF_CONTEXT, seed)),
+    }
+}
+
+/// Seal a state snapshot as one CPS-1 value (the only format written).
+fn seal_v2(key: &StateKey, plaintext: &[u8]) -> Result<Vec<u8>, PersistError> {
+    citrate_pqc::sym::seal_value(&key.cps1, AEAD_AAD_V2, plaintext)
+        .map_err(|_| PersistError::Crypto)
+}
+
+/// Open a state file: CPS-1 first (by its prefix), then the v1 layout. A v1 file whose random
+/// nonce happens to start with "CPS1" fails the CPS-1 open and is then read as v1.
+fn open_any(key: &StateKey, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, PersistError> {
+    if blob.starts_with(&citrate_pqc::sym::CPS1_MAGIC) {
+        if let Ok(pt) = citrate_pqc::sym::open_value(&key.cps1, AEAD_AAD_V2, blob) {
+            return Ok(pt);
+        }
+    }
+    open(&key.v1, blob)
 }
 
 /// The state file path inside `dir`.
@@ -170,7 +230,9 @@ fn cipher(key: &[u8; 32]) -> Aes256GcmSiv {
     Aes256GcmSiv::new(Key::<Aes256GcmSiv>::from_slice(key))
 }
 
-/// Seal `plaintext` → `nonce ‖ ciphertext` under `key` with the mandatory AAD.
+/// v1 (tests only now): seal `plaintext` → `nonce ‖ ciphertext` under `key` with the v1 AAD.
+/// Nothing in the daemon writes v1 any more; the tests use it to make v1 files.
+#[cfg(test)]
 fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, PersistError> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| PersistError::Rng)?;
@@ -226,12 +288,12 @@ pub fn ensure_state_dir(dir: &Path) -> Result<(), PersistError> {
 /// Encrypt `state` and write it atomically to `dir/mls-state.bin` (temp file in the
 /// same directory + rename; 0600 on unix). The plaintext CBOR is held only in a
 /// `Zeroizing` buffer.
-pub fn write_state(dir: &Path, key: &[u8; 32], state: &StateFile) -> Result<(), PersistError> {
+pub fn write_state(dir: &Path, key: &StateKey, state: &StateFile) -> Result<(), PersistError> {
     ensure_state_dir(dir)?;
     let mut plaintext = Zeroizing::new(Vec::new());
     ciborium::into_writer(state, &mut *plaintext)
         .map_err(|e| PersistError::Encode(e.to_string()))?;
-    let sealed = seal(key, &plaintext)?;
+    let sealed = seal_v2(key, &plaintext)?;
 
     let final_path = state_file_path(dir);
     let mut nonce = [0u8; 8];
@@ -269,7 +331,7 @@ pub fn write_state(dir: &Path, key: &[u8; 32], state: &StateFile) -> Result<(), 
 /// error so a state file cannot be silently paired with a different seed.
 pub fn load_state(
     dir: &Path,
-    key: &[u8; 32],
+    key: &StateKey,
     expected_identity: &[u8],
 ) -> Result<Option<StateFile>, PersistError> {
     let path = state_file_path(dir);
@@ -278,7 +340,7 @@ pub fn load_state(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(PersistError::Io(format!("read {}: {e}", path.display()))),
     };
-    let plaintext = open(key, &blob)?;
+    let plaintext = open_any(key, &blob)?;
     let mut state: StateFile =
         ciborium::from_reader(&plaintext[..]).map_err(|e| PersistError::Decode(e.to_string()))?;
     match state.version {
@@ -387,7 +449,7 @@ mod tests {
         let mut pt = Vec::new();
         ciborium::into_writer(&legacy, &mut pt).unwrap();
         ensure_state_dir(&dir).unwrap();
-        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        fs::write(state_file_path(&dir), seal(key.v1(), &pt).unwrap()).unwrap();
         let back = load_state(&dir, &key, &id).unwrap().expect("loads");
         assert!(back.inbox.is_empty());
         assert!(
@@ -474,7 +536,7 @@ mod tests {
         let mut pt = Vec::new();
         ciborium::into_writer(&v1, &mut pt).unwrap();
         ensure_state_dir(&dir).unwrap();
-        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        fs::write(state_file_path(&dir), seal(key.v1(), &pt).unwrap()).unwrap();
         let back = load_state(&dir, &key, &id)
             .unwrap()
             .expect("a v1 file loads");
@@ -538,7 +600,7 @@ mod tests {
         let mut pt = Vec::new();
         ciborium::into_writer(&st, &mut pt).unwrap();
         ensure_state_dir(&dir).unwrap();
-        fs::write(state_file_path(&dir), seal(&key, &pt).unwrap()).unwrap();
+        fs::write(state_file_path(&dir), seal(key.v1(), &pt).unwrap()).unwrap();
         let err = load_state(&dir, &key, &id).expect_err("an unknown version is refused");
         assert!(matches!(err, PersistError::Decode(_)), "got {err:?}");
         let _ = fs::remove_dir_all(&dir);
@@ -605,5 +667,67 @@ mod tests {
             "group name must not appear in cleartext on disk"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- L9-WP12 part 2: CPS-1 at rest (red first: these fail on the GCM-SIV/BLAKE3 writer) ----
+
+    #[test]
+    fn new_writes_are_cps1() {
+        let dir = tmp_dir();
+        let key = derive_state_key(b"seed-cps1");
+        write_state(&dir, &key, &sample(b"id")).unwrap();
+        let raw = fs::read(state_file_path(&dir)).unwrap();
+        assert_eq!(&raw[..4], b"CPS1", "the state file is a CPS-1 value");
+        assert_eq!(raw[4], 0x01);
+        // It opens as CPS-1 under the v2 AAD, and not under the v1 key.
+        assert!(citrate_pqc::sym::open_value(&key.cps1, AEAD_AAD_V2, &raw).is_ok());
+        assert!(open(key.v1(), &raw).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_key_is_hkdf_not_blake3_for_v2() {
+        let seed = b"seed-kdf";
+        let key = derive_state_key(seed);
+        let mut want = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(None, seed)
+            .expand(b"citrate-comms daemon mls-state v2", &mut want)
+            .unwrap();
+        assert_eq!(key.cps1.as_bytes(), &want);
+        assert_eq!(key.v1(), &blake3::derive_key(KDF_CONTEXT, seed));
+        assert_ne!(key.cps1.as_bytes(), key.v1());
+    }
+
+    #[test]
+    fn v1_snapshot_loads_after_upgrade_and_the_next_save_is_cps1() {
+        let dir = tmp_dir();
+        ensure_state_dir(&dir).unwrap();
+        let key = derive_state_key(b"seed-upgrade");
+        let state = sample(b"owner");
+        let mut pt = Vec::new();
+        ciborium::into_writer(&state, &mut pt).unwrap();
+        fs::write(state_file_path(&dir), seal(key.v1(), &pt).unwrap()).unwrap();
+        let loaded = load_state(&dir, &key, b"owner")
+            .unwrap()
+            .expect("v1 file loads");
+        assert_eq!(loaded.groups.len(), state.groups.len());
+        write_state(&dir, &key, &loaded).unwrap();
+        assert_eq!(&fs::read(state_file_path(&dir)).unwrap()[..4], b"CPS1");
+        let again = load_state(&dir, &key, b"owner")
+            .unwrap()
+            .expect("cps1 file loads");
+        assert_eq!(again.groups.len(), state.groups.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cps1_state_file_under_another_seed_fails_closed() {
+        let dir = tmp_dir();
+        write_state(&dir, &derive_state_key(b"right"), &sample(b"id")).unwrap();
+        assert!(matches!(
+            load_state(&dir, &derive_state_key(b"wrong"), b"id"),
+            Err(PersistError::Crypto)
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
