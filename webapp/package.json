@@ -66,6 +66,9 @@
     "vitest": "^4.1.11"
   },
   "packageManager": "pnpm@10.0.0",
+  "engines": {
+    "node": "24.x"
+  },
   "pnpm": {
     "//auditConfig": "CM2-B-B010: reviewed dependency-audit exceptions. Every entry MUST carry a reason + tracking item, mirroring the Rust deny.toml [advisories] ignore discipline. Empty = no unreviewed high advisories tolerated.",
     "auditConfig": {

@@ -1,5 +1,12 @@
 import { NextResponse } from "next/server";
-import { ID_COOKIE, ACCESS_COOKIE, REFRESH_COOKIE, clearAuthCookie, cookieValue } from "@/lib/auth/cookies";
+import {
+  ID_COOKIE,
+  ACCESS_COOKIE,
+  REFRESH_COOKIE,
+  PQ_SESSION_COOKIES,
+  clearAuthCookie,
+  cookieValue,
+} from "@/lib/auth/cookies";
 
 /**
  * Clear the local session cookies and return to the sign-in screen.
@@ -39,6 +46,7 @@ export async function POST(req: Request) {
   const origin = new URL(req.url).origin;
   const res = NextResponse.redirect(`${origin}/auth`, { status: 303 });
   res.headers.append("set-cookie", clearAuthCookie(ID_COOKIE));
+  for (const name of PQ_SESSION_COOKIES) res.headers.append("set-cookie", clearAuthCookie(name));
   res.headers.append("set-cookie", clearAuthCookie(ACCESS_COOKIE));
   res.headers.append("set-cookie", clearAuthCookie(REFRESH_COOKIE));
   return res;

@@ -7,13 +7,15 @@
  *
  * `verifySession(req)` is the ONLY identity check API routes + guards call. It
  * returns a normalized AuthSession regardless of issuer:
- *  - `oidc`  — verify a Citrate-issued JWT against auth.citrate.ai's JWKS (jose),
- *    enforcing issuer + audience, then read the sub/wallet/email/entitlement claims.
+ *  - `oidc`  — verify a Citrate-issued identity token: BOTH its RS256 half
+ *    (auth.citrate.ai's JWKS) and its detached ML-DSA-65 half (key pinned in this build;
+ *    CONSUMER-VERIFIERS), enforcing issuer + audience + expiry, then read the
+ *    sub/wallet/email/entitlement claims.
  *  - `mock`  — dev only: unsigned mock token / dev header. Disabled in prod unless
  *    ALLOW_MOCK_AUTH=1.
  */
-import { createRemoteJWKSet, jwtVerify } from "jose";
-import { ID_COOKIE, cookieValue } from "./cookies";
+import { ID_COOKIE, cookieValue, looksLikePqSig, pqSigFromCookies } from "./cookies";
+import { identityConfig, logIdentityRefusal, verifyIdentityToken, type IdentityKeys } from "./identity-token";
 import { CLAIM } from "./config";
 import type { AuthSession, Entitlement } from "./types";
 
@@ -67,39 +69,43 @@ export function tokenFromRequest(req: Request): string | null {
   return cookieValue(req, ID_COOKIE);
 }
 
-// --- OIDC (real authority) --------------------------------------------------
-
-let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
-function jwkSet() {
-  const url = process.env.OIDC_JWKS_URL;
-  if (!url) throw new Error("OIDC_JWKS_URL is not set");
-  if (!jwks) jwks = createRemoteJWKSet(new URL(url));
-  return jwks;
+/**
+ * The detached ML-DSA-65 signature that goes with `tokenFromRequest`'s token, from the
+ * SAME transport: `X-Citrate-PQ-Sig` for a Bearer caller, the two httpOnly halves for the
+ * cookie transport. A Bearer token never borrows the cookie signature. Null when absent.
+ */
+export function pqSigFromRequest(req: Request): string | null {
+  const header = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  if (header) {
+    const sig = req.headers.get("x-citrate-pq-sig");
+    return looksLikePqSig(sig) ? sig : null;
+  }
+  return pqSigFromCookies(req);
 }
+
+// --- OIDC (real authority) --------------------------------------------------
 
 let warnedOidcConfig = false;
 
 /**
- * FUA-EXPLORER-01: issuer + audience MUST both be set and enforced, or every token
- * is rejected (fail closed). auth.citrate.ai is a SHARED authority across RPs; a
- * token minted for a different relying party must never be accepted here.
- * `OIDC_AUDIENCE` must equal this client's id (`citrate-comms-web`).
+ * Verify an id_token string and its detached ML-DSA-65 signature. The single OIDC
+ * verification path, used by `verifySession(req)` (API routes), `serverSession()`
+ * (RSC/pages, from `cookies()`), the callback and the proxy's silent refresh.
+ *
+ * FUA-EXPLORER-01: issuer + audience MUST both be set and enforced, or every token is
+ * rejected (fail closed). auth.citrate.ai is a SHARED authority across RPs; a token
+ * minted for a different relying party must never be accepted here. `OIDC_AUDIENCE`
+ * must equal this client's id (`citrate-comms-web`). CONSUMER-VERIFIERS: RS256 AND
+ * ML-DSA-65 under the pinned key; an empty pin refuses everything. `keys` is a TEST
+ * SEAM (local RSA JWKS and/or test pins); production passes nothing.
  */
-function requiredOidcConfig(): { issuer: string; audience: string } | null {
-  const issuer = process.env.OIDC_ISSUER;
-  const audience = process.env.OIDC_AUDIENCE;
-  if (!issuer || !audience) return null;
-  return { issuer, audience };
-}
-
-/**
- * Verify an id_token string. The single OIDC verification path — used by both
- * `verifySession(req)` (API routes, token from the real request) and
- * `serverSession()` (RSC/pages, token from `cookies()`).
- */
-export async function verifyOidcToken(token: string | null): Promise<AuthSession> {
+export async function verifyOidcToken(
+  token: string | null,
+  pqSig: string | null,
+  keys?: IdentityKeys,
+): Promise<AuthSession> {
   if (!token) return { required: true, authenticated: false };
-  const cfg = requiredOidcConfig();
+  const cfg = identityConfig();
   if (!cfg) {
     if (!warnedOidcConfig) {
       warnedOidcConfig = true;
@@ -110,27 +116,29 @@ export async function verifyOidcToken(token: string | null): Promise<AuthSession
     }
     return { required: true, authenticated: false };
   }
+  let payload: Record<string, unknown>;
   try {
-    const { payload } = await jwtVerify(token, jwkSet(), { issuer: cfg.issuer, audience: cfg.audience });
-    const sub = payload[claimSub()] as string | undefined;
-    const walletAddress = (payload[claimWallet()] as string | undefined)?.toLowerCase();
-    const { email, verified } = trustedEmail(payload as Record<string, unknown>);
-    return {
-      required: true,
-      authenticated: Boolean(sub),
-      sub,
-      walletAddress,
-      email,
-      emailVerified: verified,
-      entitlement: readEntitlement(payload as Record<string, unknown>),
-    };
-  } catch {
+    payload = await verifyIdentityToken(token, pqSig, cfg, keys);
+  } catch (e) {
+    logIdentityRefusal("session", e);
     return { required: true, authenticated: false };
   }
+  const sub = payload[claimSub()] as string | undefined;
+  const walletAddress = (payload[claimWallet()] as string | undefined)?.toLowerCase();
+  const { email, verified } = trustedEmail(payload);
+  return {
+    required: true,
+    authenticated: Boolean(sub),
+    sub,
+    walletAddress,
+    email,
+    emailVerified: verified,
+    entitlement: readEntitlement(payload),
+  };
 }
 
 async function verifyOidc(req: Request): Promise<AuthSession> {
-  return verifyOidcToken(tokenFromRequest(req));
+  return verifyOidcToken(tokenFromRequest(req), pqSigFromRequest(req));
 }
 
 // --- Mock issuer (dev only) -------------------------------------------------

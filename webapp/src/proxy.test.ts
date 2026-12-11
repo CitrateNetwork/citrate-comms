@@ -2,10 +2,18 @@
  * The request gate (src/proxy.ts): CSP on every response (PBA-L3c-008) and the
  * same-origin guard on cookie-authenticated API mutations (PBA-L3c-026).
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { NextRequest } from "next/server";
+// CONSUMER-VERIFIERS: the silent refresh verifies the refreshed id_token (RS256 + the pinned
+// ML-DSA-65 half) before forwarding it. The production pin is empty until the soak key sitting;
+// the test authority's key is pinned here.
+vi.mock("@/lib/auth/identity-pq-pin", async () => {
+  const { authority: a } = await import("@/lib/auth/__fixtures__/dualToken");
+  return { IDENTITY_PQ_PIN: a().pq.pin };
+});
 import proxy from "./proxy";
 import { buildCsp } from "@/lib/security/csp";
+import { commsSessionCookies, jwksBody, pqSigner, signDual, tamperPqSig } from "@/lib/auth/__fixtures__/dualToken";
 
 const COOKIE = "cc_oidc_id=aaa.bbb.ccc";
 const mk = (path: string, init: { method?: string; headers?: Record<string, string> } = {}) =>
@@ -71,5 +79,85 @@ describe("proxy: CORS-simple body types on cookie-auth mutations (PBA-L3c-026)",
     expect(r.status).toBe(415);
     const ok = await proxy(mk("/api/workspaces/w1/accounts", { method: "POST", headers: { cookie: COOKIE, "sec-fetch-site": "same-origin", "content-type": "application/json" } }));
     expect(ok.status).not.toBe(415);
+  });
+});
+
+describe("proxy: silent refresh carries and verifies the ML-DSA-65 half (CONSUMER-VERIFIERS)", () => {
+  const ISSUER = "https://auth.citrate.test";
+  const AUD = "citrate-comms-web";
+  let tokenResponse: () => Record<string, unknown> = () => ({});
+  const calls: string[] = [];
+  function setup() {
+    calls.length = 0;
+    vi.stubEnv("OIDC_ISSUER", ISSUER);
+    vi.stubEnv("OIDC_AUDIENCE", AUD);
+    vi.stubEnv("OIDC_JWKS_URL", `${ISSUER}/jwks`);
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input);
+      calls.push(url);
+      if (url === `${ISSUER}/jwks`) return Response.json(jwksBody());
+      if (url === `${ISSUER}/token`) return Response.json(tokenResponse());
+      return new Response("not found", { status: 404 });
+    });
+  }
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+  const mint = (signers: Parameters<typeof signDual>[1] = {}) => {
+    const now = Math.floor(Date.now() / 1000);
+    return signDual({ sub: "did:cit:U1", iss: ISSUER, aud: AUD, iat: now, exp: now + 3600 }, signers);
+  };
+  const page = (cookie: string) => mk("/w/acme/comms", { headers: { cookie } });
+  const idSet = (r: Response) => r.headers.getSetCookie().filter((c) => c.startsWith("cc_oidc_id="));
+
+  it("forwards and sets the refreshed id_token together with both signature halves when both verify", async () => {
+    setup();
+    const t = mint();
+    tokenResponse = () => ({ id_token: t.idToken, citrate_pq_sig: t.pqSig, refresh_token: "rt2", access_token: "at2" });
+    const r = await proxy(page("cc_oidc_refresh=rt1"));
+    expect(idSet(r)).toHaveLength(1);
+    const set = r.headers.getSetCookie().map((c) => c.split(";")[0]);
+    for (const [name, value] of commsSessionCookies(t)) expect(set).toContain(`${name}=${encodeURIComponent(value)}`);
+    const forwarded = r.headers.get("x-middleware-request-cookie") ?? "";
+    for (const [name, value] of commsSessionCookies(t)) expect(forwarded).toContain(`${name}=${value}`);
+  });
+
+  it("does NOT forward or set a refreshed id_token that arrives without citrate_pq_sig", async () => {
+    setup();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = mint();
+    tokenResponse = () => ({ id_token: t.idToken, refresh_token: "rt2" });
+    const r = await proxy(page("cc_oidc_refresh=rt1"));
+    errors.mockRestore();
+    expect(idSet(r)).toHaveLength(0);
+    expect(r.headers.get("x-middleware-request-cookie") ?? "").not.toContain(t.idToken);
+  });
+
+  it("does NOT forward a refreshed id_token whose ML-DSA-65 half is tampered or from an unpinned key", async () => {
+    setup();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = mint();
+    const u = mint({ pq: pqSigner("citrate-pq-unpinned") });
+    for (const body of [
+      { id_token: t.idToken, citrate_pq_sig: tamperPqSig(t.pqSig) },
+      { id_token: u.idToken, citrate_pq_sig: u.pqSig },
+    ]) {
+      tokenResponse = () => body;
+      const r = await proxy(page("cc_oidc_refresh=rt1"));
+      expect(idSet(r)).toHaveLength(0);
+      expect(r.headers.get("x-middleware-request-cookie") ?? "").not.toContain(body.id_token);
+    }
+    errors.mockRestore();
+  });
+
+  it("refreshes a session whose id cookie is fresh but carries no signature halves (pre-upgrade)", async () => {
+    setup();
+    const old = mint();
+    const t = mint();
+    tokenResponse = () => ({ id_token: t.idToken, citrate_pq_sig: t.pqSig });
+    const r = await proxy(page(`cc_oidc_id=${old.idToken}; cc_oidc_refresh=rt1`));
+    expect(calls).toContain(`${ISSUER}/token`);
+    expect(idSet(r)).toHaveLength(1);
   });
 });
