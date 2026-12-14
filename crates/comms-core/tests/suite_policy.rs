@@ -92,13 +92,14 @@ fn the_pq_flag_is_strict() {
             "{on}"
         );
     }
+    // The off values are recognized, and refused by a release build (see
+    // tests/suite_policy_release.rs); only the dev feature turns them into an opt-out.
     for off in ["0", "false", "off"] {
-        assert!(
-            !SuitePolicy::from_env_values(Some(off), None)
-                .unwrap()
-                .pq_default,
-            "{off}"
-        );
+        let got = SuitePolicy::from_env_values(Some(off), None);
+        #[cfg(feature = "dev-classic-opt-out")]
+        assert!(!got.unwrap().pq_default, "{off}");
+        #[cfg(not(feature = "dev-classic-opt-out"))]
+        assert!(got.unwrap_err().contains(suite_policy::PQ_MLS_ENV), "{off}");
     }
     let e = SuitePolicy::from_env_values(Some("yes"), None).unwrap_err();
     assert!(e.contains(suite_policy::PQ_MLS_ENV), "{e}");
