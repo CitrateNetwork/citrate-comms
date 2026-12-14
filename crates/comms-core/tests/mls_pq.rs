@@ -55,7 +55,10 @@ fn pq_flag_is_strict_and_on_by_default() {
     // Owner decision 8 (2026-12-08): PQ is the default for new groups.
     assert_eq!(mls_suite::pq_mls_enabled(None), Ok(true));
     assert_eq!(mls_suite::pq_mls_enabled(Some("")), Ok(true));
+    #[cfg(feature = "dev-classic-opt-out")]
     assert_eq!(mls_suite::pq_mls_enabled(Some("0")), Ok(false));
+    #[cfg(not(feature = "dev-classic-opt-out"))]
+    assert!(mls_suite::pq_mls_enabled(Some("0")).is_err());
     assert_eq!(mls_suite::pq_mls_enabled(Some("1")), Ok(true));
     let e = mls_suite::pq_mls_enabled(Some("yes")).unwrap_err();
     assert!(e.contains(mls_suite::PQ_MLS_ENV), "{e}");

@@ -99,8 +99,9 @@ pub fn describe(s: Suite) -> SuiteParts {
 }
 
 /// Parse [`PQ_MLS_ENV`]: unset, empty, `1`, `true` or `on` is on (the default since owner
-/// decision 8); `0`, `false` or `off` is off (classic new groups, only until the cutoff);
-/// anything else is refused. Same rules as [`crate::suite_policy::SuitePolicy::from_env_values`].
+/// decision 8); `0`, `false` or `off` is refused by a release build and is off only with the dev
+/// feature `dev-classic-opt-out` (classic new groups, only until the cutoff); anything else is
+/// refused. Same rules as [`crate::suite_policy::SuitePolicy::from_env_values`].
 pub fn pq_mls_enabled(v: Option<&str>) -> Result<bool, String> {
     crate::suite_policy::SuitePolicy::from_env_values(v, None).map(|p| p.pq_default)
 }
