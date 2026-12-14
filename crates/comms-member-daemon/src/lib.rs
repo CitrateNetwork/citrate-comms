@@ -173,10 +173,10 @@ pub struct MemberDaemon {
     /// `Some` = snapshot every MLS + registry mutation to an encrypted file and rehydrate
     /// it on startup.
     persist: Option<PersistCtx>,
-    /// Owner decision 8: the suite policy. New groups are PQ by default (`CITRATE_COMMS_PQ_MLS`
-    /// opts out only until the cutoff), a PQ KeyPackage is always published, a classic one only
-    /// until the cutoff (`CITRATE_COMMS_CLASSIC_MLS_CUTOFF`), and classic groups are refused from
-    /// the cutoff on. Read from the environment at start-up.
+    /// Owner decision 8: the suite policy. New groups are PQ (a release build refuses the
+    /// `CITRATE_COMMS_PQ_MLS` off values at start-up), a PQ KeyPackage is always published, a
+    /// classic one only until the cutoff (`CITRATE_COMMS_CLASSIC_MLS_CUTOFF`), and classic groups
+    /// are refused from the cutoff on. Read from the environment at start-up.
     policy: SuitePolicy,
     /// GC-2: why recent incoming role grants were refused (newest last, bounded by
     /// [`GRANT_LOG_CAP`]). In memory only.
@@ -803,8 +803,10 @@ impl MemberDaemon {
         self.policy
     }
 
-    /// Replace the suite policy (operator configuration, tests). Like the environment, it may
-    /// only bring the classic cutoff forward, never push it past the compiled default.
+    /// Replace the suite policy. Tests only: a shipped daemon takes its policy from the
+    /// environment alone, which cannot turn PQ groups off. Like the environment, it may only
+    /// bring the classic cutoff forward, never push it past the compiled default.
+    #[cfg(test)]
     pub fn set_suite_policy(&mut self, policy: SuitePolicy) -> Result<(), DaemonError> {
         if policy.classic_cutoff_ms > SuitePolicy::default().classic_cutoff_ms {
             return Err(DaemonError::Mls(format!(

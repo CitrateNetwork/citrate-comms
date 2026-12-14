@@ -25,8 +25,11 @@ pub const IETF_PQ_SUITE: u16 = 0x0011;
 /// The provisional code point of the same suite (OpenMLS 0.9, citrate-comms L9-WP09).
 pub const PROVISIONAL_PQ_SUITE: u16 = 0x004E;
 
-/// The daemon env flag for PQ groups. Unset or empty: on (the default). `0`, `false`, `off`:
-/// new groups stay classic until the cutoff. Anything else is refused.
+/// The daemon env flag for PQ groups. Unset, empty, `1`, `true`, `on`: on (the default, and the
+/// only setting a release build accepts). `0`, `false`, `off`: refused at start-up (owner decision
+/// 2026-12-14: a release build always creates post-quantum groups); with the dev feature
+/// `dev-classic-opt-out` (tests only, never a shipped binary) they keep new groups classic until
+/// the cutoff. Anything else is refused.
 pub const PQ_MLS_ENV: &str = "CITRATE_COMMS_PQ_MLS";
 
 /// The daemon env value for the classic cutoff: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` (UTC),
@@ -76,8 +79,9 @@ pub enum PolicyRefusal {
 /// The suite policy of one member daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SuitePolicy {
-    /// New groups are PQ (the default). False only when the operator opted out, and only
-    /// until the cutoff.
+    /// New groups are PQ (the default). False only in tests and dev builds (feature
+    /// `dev-classic-opt-out`), and only until the cutoff; a release build never reads false
+    /// from its environment.
     pub pq_default: bool,
     /// Unix ms from which classic groups are refused.
     pub classic_cutoff_ms: u64,
@@ -103,7 +107,14 @@ impl SuitePolicy {
     pub fn from_env_values(pq: Option<&str>, cutoff: Option<&str>) -> Result<Self, String> {
         let pq_default = match pq.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("1") | Some("true") | Some("on") => true,
-            Some("0") | Some("false") | Some("off") => false,
+            Some("0") | Some("false") | Some("off") => {
+                if !cfg!(feature = "dev-classic-opt-out") {
+                    return Err(format!(
+                        "{PQ_MLS_ENV}: the classic opt-out is not available in this build; new groups are always post-quantum. Unset {PQ_MLS_ENV} (or set it to 1)"
+                    ));
+                }
+                false
+            }
             Some(other) => return Err(format!("{PQ_MLS_ENV} must be 1 or 0, got {other:?}")),
         };
         let max = default_cutoff_ms();

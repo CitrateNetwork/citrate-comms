@@ -38,6 +38,10 @@ mls = [
     "openmls_traits/draft-ietf-mls-pq-ciphersuites",
     "openmls_basic_credential/draft-ietf-mls-pq-ciphersuites",
 ]
+# Tests and development only: honour `CITRATE_COMMS_PQ_MLS=0` (new groups stay classic until the
+# cutoff). Off in every shipped binary: a release build refuses the off values at start-up.
+# No manifest, workflow or deploy script may enable it (tests/suite_policy_release.rs).
+dev-classic-opt-out = []
 # `store` gates the RocksDB + AES-256-GCM-SIV persistence layer (used by the relay).
 store = ["dep:rocksdb", "dep:aes-gcm-siv", "dep:getrandom"]
 
