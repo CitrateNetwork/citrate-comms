@@ -107,6 +107,11 @@ pub enum Request {
     /// Join every group this member has a pending Welcome for (the add-by-address path, for a
     /// headless member that is never told the group id). Answers `Joined`.
     JoinPending,
+    /// L9-WP10: the owner moves a group to the PQ suite now (otherwise it moves on its next
+    /// member update). Answers `Migrated`.
+    MigrateGroupPq {
+        group: String,
+    },
     /// This daemon's member (wallet) address — the address a human adds to a group. Answers `Whoami`.
     Whoami,
     /// L4-WP05: set this member's own name in a group (an empty name clears it). Signed with the
@@ -147,6 +152,12 @@ pub struct RosterEntry {
 pub struct GroupView {
     pub id: String,
     pub name: String,
+    /// The group's MLS ciphersuite code point (0x0001 classic; a PQ one otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphersuite: Option<u16>,
+    /// L9-WP10: hex id of the PQ group this one moved to (the old one is then read-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
 }
 
 /// One decrypted message.
@@ -181,6 +192,14 @@ pub enum Response {
         member: String,
         welcome: String,
         ratchet_tree: String,
+        /// L9-WP10: set when the add moved the group to its PQ successor (hex id); the member
+        /// was added there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+    },
+    /// L9-WP10: answer to `MigrateGroupPq`, the PQ successor's hex id.
+    Migrated {
+        successor: String,
     },
     Messages {
         messages: Vec<MsgView>,
@@ -284,6 +303,8 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                 .map(|(id, name)| GroupView {
                     id: hex::encode(id.0),
                     name,
+                    ciphersuite: daemon.group_ciphersuite(id),
+                    successor: daemon.group_successor(id).map(|g| hex::encode(g.0)),
                 })
                 .collect(),
         },
@@ -301,6 +322,7 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                     member: hex::encode(add.member.0),
                     welcome: hex::encode(add.welcome),
                     ratchet_tree: hex::encode(add.ratchet_tree),
+                    moved_to: add.moved_to.map(|g| hex::encode(g.0)),
                 },
                 Err(e) => Response::Error {
                     message: e.to_string(),
@@ -573,6 +595,20 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                 retry_in_secs: link.retry_in_secs,
                 last_error: link.last_error,
                 failures: link.failures,
+            }
+        }
+        Request::MigrateGroupPq { group } => {
+            let gid = match parse_gid(&group) {
+                Ok(g) => g,
+                Err(m) => return Response::Error { message: m },
+            };
+            match daemon.migrate_group_to_pq(gid) {
+                Ok(next) => Response::Migrated {
+                    successor: hex::encode(next.0),
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
             }
         }
         Request::JoinPending => match daemon.join_pending() {
