@@ -1522,3 +1522,59 @@ fn after_the_cutoff_a_member_refuses_to_join_a_classic_group() {
     }
     assert!(bob.list_groups().is_empty());
 }
+
+#[test]
+fn full_directory_preserves_existing_groups_across_restarts() {
+    let wallet = EthWallet::generate();
+    let seed = wallet.secret_bytes();
+    let url = spawn_ws_relay(wallet.address());
+    let tmp = tempfile::tempdir().expect("state");
+    let dir = tmp.path().join("member");
+    let mut owner = ws_persistent(&url, &seed, &dir);
+    let gid = owner.create_group("existing").expect("create");
+    let peer = EthWallet::generate();
+    let addr = peer.address();
+    let mut bob = ws_member(&url, peer);
+    owner.add_member(gid, addr).expect("add");
+    for _ in 0..60 {
+        if bob.join_pending().expect("join").contains(&gid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(bob.list_groups().len(), 1);
+    // Fill a real authenticated directory independently of the active suite policy.
+    let mut full = false;
+    for i in 0..=64 {
+        // Match normal launches. The relay separately limits challenges per connection.
+        if i == 20 || i == 40 || i == 56 {
+            owner.persist_state().expect("checkpoint");
+            drop(owner);
+            owner = ws_persistent(&url, &seed, &dir);
+        }
+        owner.now += 1;
+        let result = crate::publish_kp_for(
+            owner.relay.as_mut(), &owner.wallet, &owner.mls, &owner.domain,
+            owner.now, crate::Suite::Pq,
+        );
+        if let Err(e) = result {
+            assert!(e.to_string().contains("key package quota exceeded for wallet"), "{e}");
+            full = true;
+            break;
+        }
+    }
+    assert!(full);
+    owner.persist_state().expect("save");
+    let size = owner.mls.snapshot_storage().expect("snapshot").len();
+    drop(owner);
+    for _ in 0..2 {
+        let restored = ws_persistent(&url, &seed, &dir);
+        assert_eq!(restored.mls.snapshot_storage().expect("restored").len(), size);
+        assert_eq!(restored.list_groups().len(), 1);
+    }
+    let mut restored = ws_persistent(&url, &seed, &dir);
+    restored.send(gid, "after quota").expect("send");
+    assert!(await_body(&mut bob, gid, "after quota"));
+    bob.send(gid, "reply").expect("reply");
+    assert!(await_body(&mut restored, gid, "reply"));
+}

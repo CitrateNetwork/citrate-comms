@@ -506,7 +506,7 @@ impl MemberDaemon {
             None => None,
         };
 
-        let (mls, groups, inbox, consumed) = match restored {
+        let (mut mls, groups, inbox, consumed) = match restored {
             Some(mg) => mg,
             None => (
                 MlsMember::new(&identity).map_err(|e| DaemonError::Mls(e.to_string()))?,
@@ -525,7 +525,18 @@ impl MemberDaemon {
         // Owner decision 8: a PQ KeyPackage always (so PQ groups can add this member), and a
         // classic one only while classic groups may still be used.
         let policy = SuitePolicy::from_env().map_err(DaemonError::Mls)?;
-        publish_member_kps(relay.as_mut(), &wallet, &mls, &domain, &mut d_now, &policy)?;
+        if persist.is_some() {
+            replenish_persistent(
+                relay.as_mut(),
+                &wallet,
+                &mut mls,
+                &domain,
+                &mut d_now,
+                &policy,
+            )?;
+        } else {
+            publish_member_kps(relay.as_mut(), &wallet, &mls, &domain, &mut d_now, &policy)?;
+        }
         // A networked relay signs in again by itself after a redial (in the background, so no
         // request waits on it). It gets its own copy of the comms key, in this process only.
         let signer_wallet = EthWallet::from_secret_key(&wallet.secret_bytes())
@@ -1876,14 +1887,25 @@ impl MemberDaemon {
         }
         self.now = self.now.max(wall_ms()) + 1;
         let mut now = self.now;
-        let republished = publish_member_kps(
-            self.relay.as_mut(),
-            &self.wallet,
-            &self.mls,
-            &self.domain,
-            &mut now,
-            &self.policy,
-        );
+        let republished = if self.persist.is_some() {
+            replenish_persistent(
+                self.relay.as_mut(),
+                &self.wallet,
+                &mut self.mls,
+                &self.domain,
+                &mut now,
+                &self.policy,
+            )
+        } else {
+            publish_member_kps(
+                self.relay.as_mut(),
+                &self.wallet,
+                &self.mls,
+                &self.domain,
+                &mut now,
+                &self.policy,
+            )
+        };
         self.now = now;
         match republished {
             Ok(()) => {
@@ -1969,6 +1991,20 @@ pub fn publish_kp_for(
     now: u64,
     suite: Suite,
 ) -> Result<(), DaemonError> {
+    let pubn = prepare_package(relay, w, m, domain, now, suite)?;
+    relay
+        .publish_key_package(pubn, now)
+        .map_err(DaemonError::Relay)
+}
+
+fn prepare_package(
+    relay: &mut dyn Relay,
+    w: &EthWallet,
+    m: &MlsMember,
+    domain: &str,
+    now: u64,
+    suite: Suite,
+) -> Result<KeyPackagePublication, DaemonError> {
     let sig_pub = m.sig_pubkey();
     let nonce = relay.issue_challenge(now).map_err(DaemonError::Relay)?;
     let pubn = KeyPackagePublication {
@@ -1981,10 +2017,58 @@ pub fn publish_kp_for(
         nonce,
         relay_domain: domain.into(),
     };
-    relay
-        .publish_key_package(pubn, now)
-        .map(|_| ())
-        .map_err(|e| DaemonError::Relay(e.to_string()))
+    Ok(pubn)
+}
+
+// The deployed relay returns a text error. Match only the publication response,
+// never a login, nonce, network or storage error. Do not infer invite readiness.
+fn directory_full(error: &str) -> bool {
+    matches!(
+        error,
+        "server error: key package quota exceeded for wallet (max 64)"
+            | "key package quota exceeded for wallet (max 64)"
+    )
+}
+
+// A full directory prevents replenishment, not use of an authenticated session.
+// Checkpoint per suite so the last free slot can be filled without losing the
+// accepted package or persisting new, rejected private material on each restart.
+fn replenish_persistent(
+    relay: &mut dyn Relay,
+    w: &EthWallet,
+    m: &mut MlsMember,
+    domain: &str,
+    now: &mut u64,
+    policy: &SuitePolicy,
+) -> Result<(), DaemonError> {
+    let classic = policy.publish_classic_key_package(wall_ms());
+    for suite in [Suite::Classic, Suite::Pq] {
+        if suite == Suite::Classic && !classic {
+            continue;
+        }
+        let before = zeroize::Zeroizing::new(
+            m.snapshot_storage()
+                .map_err(|e| DaemonError::Mls(e.to_string()))?,
+        );
+        let pubn = prepare_package(relay, w, m, domain, *now, suite)?;
+        match relay.publish_key_package(pubn, *now) {
+            Ok(()) => {
+                if suite == Suite::Classic {
+                    *now += 1;
+                }
+            }
+            Err(e) if directory_full(&e) => {
+                *m = MlsMember::restore(&w.address().0, &m.sig_pubkey(), &before)
+                    .map_err(|e| DaemonError::Mls(e.to_string()))?;
+                eprintln!(
+                    "comms-member-daemon: key package directory full, replenishment deferred"
+                );
+                break;
+            }
+            Err(e) => return Err(DaemonError::Relay(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Reconcile a group's tracked roster against the authenticated MLS membership after an
