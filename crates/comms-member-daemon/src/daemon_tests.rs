@@ -1148,3 +1148,12 @@ fn a_lying_relay_cannot_put_a_classic_member_into_a_pq_group() {
     assert_eq!(g.members.len(), 1, "bob was not added");
     owner.send(gid, "still works").expect("the group stays usable");
 }
+
+#[test]
+fn capacity_is_not_a_generic_publication_error() {
+    assert!(crate::directory_full("server error: key package quota exceeded for wallet (max 64)"));
+    for message in ["unauthenticated", "server error: nonce rejected", "timeout",
+        "server error: key package quota exceeded for wallet (max 64) extra"] {
+        assert!(!crate::directory_full(message));
+    }
+}
