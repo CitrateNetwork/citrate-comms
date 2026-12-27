@@ -53,6 +53,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      - name: Legacy approval restore contract
+        run: node --test scripts/restore-legacy-approvals.test.mjs
       - name: integration (real Postgres)
         run: pnpm test:int
         env:
