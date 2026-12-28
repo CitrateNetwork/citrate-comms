@@ -396,6 +396,10 @@ impl Default for WsTiming {
     }
 }
 
+/// One fetch reads what was pushed for at most this long, so a busy group cannot hold up the
+/// caller. The rest stays in line for the next fetch.
+const FETCH_LIMIT: Duration = Duration::from_millis(500);
+
 /// A full-jitter wait: uniform in `[0, ceiling]` from the random `r`. Spreads a fleet-wide redial
 /// (a relay restart, a forced update) instead of every client knocking at the same instant.
 pub fn jittered(ceiling: Duration, r: u64) -> Duration {
@@ -820,12 +824,16 @@ impl Relay for WsRelay {
         };
         self.rt.block_on(async move {
             let mut out = Vec::new();
+            let until = Instant::now() + FETCH_LIMIT;
             while let Ok(Some((arrival, env))) =
                 tokio::time::timeout(Duration::from_millis(20), c.next_unclaimed()).await
             {
                 if take(&env) {
                     c.claim(arrival).await;
                     out.push(env);
+                }
+                if Instant::now() >= until {
+                    break;
                 }
             }
             out

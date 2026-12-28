@@ -168,6 +168,10 @@ pub struct StateFile {
     /// Ids of dropped invitations, so none is listed again. `#[serde(default)]` for older files.
     #[serde(default)]
     pub dropped: Vec<[u8; 32]>,
+    /// Messages already decrypted (which works only once) and not returned by a poll yet.
+    /// `#[serde(default)]` for older files.
+    #[serde(default)]
+    pub read_ahead: Vec<crate::Msg>,
 }
 
 impl StateFile {
@@ -186,6 +190,7 @@ impl StateFile {
             inbox: Vec::new(),
             consumed: Vec::new(),
             dropped: Vec::new(),
+            read_ahead: Vec::new(),
         }
     }
 }
@@ -589,7 +594,7 @@ mod tests {
         assert_eq!(m.role, Role::Admin);
         assert_eq!((&m.name, &m.nick, &m.nick_by), (&None, &None, &None));
         // Nor does it know invitations or leaving members.
-        assert!(back.dropped.is_empty());
+        assert!(back.dropped.is_empty() && back.read_ahead.is_empty());
         let g = &back.groups[0];
         assert!(g.invitation.is_none() && g.leaving.is_empty() && g.unsent_commit.is_none());
         // Written back, it is a v2 file with the names it now carries.

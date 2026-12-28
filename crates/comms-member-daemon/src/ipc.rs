@@ -120,7 +120,9 @@ pub enum Request {
         id: String,
     },
     /// Leave a group: the others are asked to take this member out, and everything held of it
-    /// here is deleted. An owner transfers the group first, unless nobody else is in it.
+    /// here is deleted. The others stop listing and addressing this member; the relay may still
+    /// count them as a member of the group. An owner transfers the group first, unless nobody
+    /// else is in it.
     LeaveGroup {
         group: String,
     },
