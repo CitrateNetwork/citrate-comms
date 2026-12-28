@@ -14,9 +14,14 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 
-/// One question to the running relay server: how many audit records it holds. Every accepted
-/// envelope, KeyPackage and membership change adds one.
-type Ask = Sender<usize>;
+/// What a test asks of the running relay server.
+enum Ask {
+    /// How many audit records it holds. Every accepted envelope, KeyPackage and membership
+    /// change adds one.
+    AuditLen(Sender<usize>),
+    /// Pause it, or let it go on.
+    Pause(bool, Sender<usize>),
+}
 
 struct TestRelay {
     url: String,
@@ -35,7 +40,14 @@ impl TestRelay {
                 let (addr, _handle) = server.clone().bind("127.0.0.1:0").await.expect("bind");
                 url_tx.send(format!("ws://{addr}")).expect("url");
                 // Serves until the test drops its handle; the runtime then closes every socket.
-                while let Some(reply) = asked.recv().await {
+                while let Some(ask) = asked.recv().await {
+                    let reply = match ask {
+                        Ask::AuditLen(reply) => reply,
+                        Ask::Pause(on, reply) => {
+                            server.set_paused(on);
+                            reply
+                        }
+                    };
                     let _ = reply.send(server.snapshot().await.1);
                 }
             });
@@ -49,8 +61,14 @@ impl TestRelay {
 
     fn audit_len(&self) -> usize {
         let (tx, rx) = channel();
-        self.ask.send(tx).expect("relay runs");
+        self.ask.send(Ask::AuditLen(tx)).expect("relay runs");
         rx.recv().expect("answer")
+    }
+
+    fn pause(&self, on: bool) {
+        let (tx, rx) = channel();
+        self.ask.send(Ask::Pause(on, tx)).expect("relay runs");
+        rx.recv().expect("answer");
     }
 }
 
@@ -1361,4 +1379,105 @@ fn a_newer_invitation_replaces_the_older_also_when_all_places_are_taken() {
     assert_eq!(now[255]["group"], full[3]["group"]);
     assert_ne!(now[255]["id"], full[3]["id"]);
     assert!(!now.contains(&full[3]));
+}
+
+/// `d` and `other` can still read each other.
+fn still_together(d: &mut MemberDaemon, other: &mut MemberDaemon, gid: GroupId) {
+    settle(&mut [d, other], gid);
+    d.send(gid, "one way").expect("send");
+    assert!(await_body(other, gid, "one way"));
+    other.send(gid, "and back").expect("send");
+    assert!(await_body(d, gid, "and back"));
+}
+
+#[test]
+fn a_change_while_the_relay_is_away_changes_nothing() {
+    let (_relay, mut owner, bob, mut carol, gid) = trio();
+    // A link whose relay is gone, in place of the owner's own for the two calls.
+    let gone = TestRelay::spawn(owner.owner());
+    let away = WsRelay::connect_insecure(&gone.url).expect("connect");
+    drop(gone);
+    for _ in 0..100 {
+        if !away.is_connected() {
+            break;
+        }
+        nap(50);
+    }
+    assert!(!away.is_connected());
+    let link = std::mem::replace(&mut owner.relay, Box::new(away));
+    owner.offboard(gid, bob.owner()).expect_err("away");
+    owner
+        .transfer_ownership(gid, bob.owner())
+        .expect_err("away");
+    owner.relay = link;
+    still_together(&mut owner, &mut carol, gid);
+}
+
+#[test]
+fn an_offboard_the_relay_does_not_allow_changes_nothing() {
+    // The relay lets the group's creator offboard, not whoever owns it later.
+    let (_relay, mut owner, bob, mut carol, gid) = trio();
+    owner.transfer_ownership(gid, carol.owner()).expect("hand over");
+    settle(&mut [&mut carol], gid);
+    carol.offboard(gid, bob.owner()).expect_err("not allowed");
+    still_together(&mut carol, &mut owner, gid);
+}
+
+#[test]
+fn an_add_that_comes_second_to_an_offboard_changes_nothing() {
+    // The relay refuses it for the recipient who is gone, before it looks at the epoch.
+    let (creator_w, second_w) = (EthWallet::generate(), EthWallet::generate());
+    let relay = TestRelay::spawn(second_w.address());
+    let mut creator = member(&relay, creator_w);
+    let mut second = member(&relay, second_w);
+    let mut dave = member(&relay, EthWallet::generate());
+    let gid = creator.create_group("lab").expect("create");
+    bring_in(&mut creator, gid, &mut second);
+    bring_in(&mut creator, gid, &mut dave);
+    settle(&mut [&mut second, &mut dave], gid);
+    second.offboard(gid, dave.owner()).expect("offboard");
+    nap(200);
+    creator.receive();
+    let on_the_way = std::mem::take(&mut creator.inbox);
+    let eve = member(&relay, EthWallet::generate());
+    creator.add_member(gid, eve.owner()).expect_err("second");
+    creator.inbox = on_the_way;
+    still_together(&mut creator, &mut second, gid);
+}
+
+#[test]
+fn of_two_invitations_for_the_last_place_the_newer_is_shown() {
+    let anchor = EthWallet::generate();
+    let relay = TestRelay::spawn(anchor.address());
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut crowd = RawInviter::new(&relay);
+    for n in 0..255u8 {
+        crowd.register(GroupId([n; 32]));
+        crowd.invite(GroupId([n; 32]), bob.owner(), vec![n], Vec::new());
+    }
+    list_until(&mut bob, 255);
+    let last = GroupId([255; 32]);
+    crowd.register(last);
+    crowd.invite(last, bob.owner(), b"older".to_vec(), Vec::new());
+    crowd.invite(last, bob.owner(), b"newer".to_vec(), Vec::new());
+    nap(200);
+    assert_eq!(list(&mut bob).len(), 256);
+    let shown = bob.waiting().find(|e| e.group_id == last).expect("listed");
+    assert_eq!(shown.ciphertext, b"newer");
+}
+
+#[test]
+fn a_change_while_the_relay_is_paused_changes_nothing() {
+    let (relay, mut owner, bob, mut carol, gid) = trio();
+    let (epoch, listed) = (owner.mls_epoch(gid).unwrap(), wallets(&owner, gid));
+    relay.pause(true);
+    owner.offboard(gid, bob.owner()).expect_err("paused");
+    owner
+        .transfer_ownership(gid, bob.owner())
+        .expect_err("paused");
+    assert_eq!(owner.mls_epoch(gid).unwrap(), epoch);
+    assert_eq!(wallets(&owner, gid), listed);
+    assert_eq!(owner.group_owner(gid), Some(owner.owner()));
+    relay.pause(false);
+    still_together(&mut owner, &mut carol, gid);
 }
