@@ -2160,3 +2160,8 @@ fn onboard(
 mod tests {
     include!("daemon_tests.rs");
 }
+
+#[cfg(test)]
+mod invitation_tests {
+    include!("invitation_tests.rs");
+}

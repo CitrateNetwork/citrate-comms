@@ -192,3 +192,42 @@ fn a_wrong_bearer_and_a_missing_daemon_fail_closed() {
     assert!(matches!(err, ClientError::Connect(..)));
     assert_eq!(client_fail(err).code, EXIT_DAEMON);
 }
+
+// --- invitations and leaving ----------------------------------------------------------------
+
+#[test]
+fn invitation_and_leave_commands_need_their_arguments() {
+    let id = "ab".repeat(32);
+    for ok in [
+        vec!["invitations"],
+        vec!["accept", "--id", &id],
+        vec!["drop", "--id", &id],
+        vec!["leave", "--group", &id],
+    ] {
+        assert!(parse_args(&argv(&ok), no_stdin).is_ok(), "{ok:?}");
+        assert!(USAGE.contains(&format!("\n  {}", ok[0])), "{ok:?} is in the usage");
+    }
+    for bad in [vec!["accept"], vec!["drop"], vec!["leave"], vec!["accept", "--id"]] {
+        assert!(parse_args(&argv(&bad), no_stdin).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn invitation_and_leave_commands_answer_from_a_live_daemon() {
+    let (path, bearer, _) = spawn_daemon("invitations");
+    let mut c = IpcClient::connect(&path, &bearer).expect("connect");
+    let mut go = |args: &[&str]| {
+        let (_, cmd) = parse_args(&argv(args), no_stdin).expect("parses");
+        run(&mut c, cmd)
+    };
+    let none = go(&["invitations"]);
+    assert_eq!(none.code, EXIT_OK, "{}", none.json);
+    assert_eq!(none.json, serde_json::json!({"ok": true, "invitations": []}));
+
+    let id = "ab".repeat(32);
+    assert_eq!(go(&["accept", "--id", &id]).code, EXIT_ERROR, "no such invitation");
+    let dropped = go(&["drop", "--id", &id]);
+    assert_eq!(dropped.code, EXIT_OK, "{}", dropped.json);
+    assert_eq!(dropped.json, serde_json::json!({"ok": true, "dropped": id}));
+    assert_eq!(go(&["leave", "--group", &id]).code, EXIT_ERROR, "no such group");
+}
