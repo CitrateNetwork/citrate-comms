@@ -48,6 +48,17 @@ pub enum DaemonError {
     NoGroup(String),
     #[error("no key package published for {0}")]
     NoKeyPackage(String),
+    /// comms#102: the relay returned KeyPackage(s) whose MLS ciphersuite does not match the
+    /// group's suite (for example a classic 0x0001 package for a post-quantum 0x004E group).
+    #[error(
+        "key package suite mismatch for {member}: group requires {expected:#06x}, got {}",
+        format_opt_suite(*got)
+    )]
+    KeyPackageSuiteMismatch {
+        member: String,
+        expected: u16,
+        got: Option<u16>,
+    },
     #[error("not a member of this group: {0}")]
     NoMember(String),
     #[error("rbac error: {0}")]
@@ -63,6 +74,13 @@ pub enum DaemonError {
     /// after the cutoff, or a suite citrate-comms does not use).
     #[error("{0}")]
     SuitePolicy(#[from] PolicyRefusal),
+}
+
+fn format_opt_suite(suite: Option<u16>) -> String {
+    match suite {
+        Some(code) => format!("{code:#06x}"),
+        None => "unknown".into(),
+    }
 }
 
 /// A member of a group as the daemon tracks it: the wallet, the MLS signature pubkey (to map to a
@@ -255,6 +273,10 @@ type Rehydrated = (
 
 /// Upper bound on [`MemberDaemon::grant_log`].
 const GRANT_LOG_CAP: usize = 64;
+
+/// comms#102: maximum KeyPackage takes per `add_member` call when an older or misbehaving relay
+/// hands out a package whose ciphersuite does not match the group's suite.
+const MAX_KP_SUITE_TAKES: usize = 8;
 
 /// GC-2: a member's role as every client derives it: the group-context owner is `Owner`,
 /// anyone else has their roster role (a stale `Owner` in the roster reads as `Admin`).
@@ -1268,11 +1290,43 @@ impl MemberDaemon {
             .map(|g| g.handle.ciphersuite())
             .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
         let want = comms_core::suite_policy::is_pq(suite).then_some(suite);
-        let kp = self
-            .relay
-            .take_key_package_for(&member, want)
-            .map_err(DaemonError::Relay)?
-            .ok_or_else(|| DaemonError::NoKeyPackage(hex::encode(member.0)))?;
+        // comms#102: check the KeyPackage header's ciphersuite against the group's suite before
+        // `handle.add`. An older relay that ignores `want` (pre-#86) returns oldest-first, which
+        // may be the member's classic package ahead of their PQ one; retry a bounded number of
+        // times, then fail with a typed `KeyPackageSuiteMismatch`.
+        let mut last_mismatch: Option<Option<u16>> = None;
+        let mut matched: Option<KeyPackagePublication> = None;
+        for _ in 0..MAX_KP_SUITE_TAKES {
+            match self
+                .relay
+                .take_key_package_for(&member, want)
+                .map_err(DaemonError::Relay)?
+            {
+                Some(candidate) => {
+                    let got = comms_core::kp_header::suite_of(&candidate.key_package);
+                    if got == Some(suite) {
+                        matched = Some(candidate);
+                        break;
+                    }
+                    last_mismatch = Some(got);
+                }
+                None => break,
+            }
+        }
+        let kp = match matched {
+            Some(kp) => kp,
+            None => {
+                let member_hex = hex::encode(member.0);
+                return Err(match last_mismatch {
+                    Some(got) => DaemonError::KeyPackageSuiteMismatch {
+                        member: member_hex,
+                        expected: suite,
+                        got,
+                    },
+                    None => DaemonError::NoKeyPackage(member_hex),
+                });
+            }
+        };
         // The relay is untrusted (RFC 9420 §3; `01_SCOPE.md` §2). Verify HERE, in
         // the client admitting the member, that this KeyPackage genuinely belongs
         // to `member` before it is added and before its `mls_sig_pubkey` is trusted
