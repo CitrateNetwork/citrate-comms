@@ -107,6 +107,23 @@ pub enum Request {
     /// Join every group this member has a pending Welcome for (the add-by-address path, for a
     /// headless member that is never told the group id). Answers `Joined`.
     JoinPending,
+    /// The invitations that wait, oldest first. Joins nothing. Answers `Invitations`.
+    ListInvitations,
+    /// Join by exactly this invitation (its `id` from the list). The sender and the group on the
+    /// list are checked against the encrypted invitation first. `Ok` again if it was joined
+    /// already. After an error it is still on the list only if another try can work.
+    AcceptInvitation {
+        id: String,
+    },
+    /// Throw this invitation away for good; its sender is told nothing. `Ok` for an unknown id.
+    DropInvitation {
+        id: String,
+    },
+    /// Leave a group: the others are asked to take this member out, and everything held of it
+    /// here is deleted. An owner transfers the group first, unless nobody else is in it.
+    LeaveGroup {
+        group: String,
+    },
     /// This daemon's member (wallet) address — the address a human adds to a group. Answers `Whoami`.
     Whoami,
     /// L4-WP05: set this member's own name in a group (an empty name clears it). Signed with the
@@ -147,6 +164,17 @@ pub struct RosterEntry {
 pub struct GroupView {
     pub id: String,
     pub name: String,
+}
+
+/// One invitation that waits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationView {
+    /// SHA-256 (hex) of the group id, the sender's address and the invitation's bytes.
+    pub id: String,
+    pub group: String,
+    /// The sender the relay names (`0x`-prefixed hex). Checked by `AcceptInvitation`, not here.
+    pub from: String,
 }
 
 /// One decrypted message.
@@ -211,6 +239,10 @@ pub enum Response {
     Joined {
         groups: Vec<String>,
     },
+    /// The invitations that wait, oldest first (empty = none).
+    Invitations {
+        invitations: Vec<InvitationView>,
+    },
     /// The member address (`0x`-prefixed hex) — answer to `Whoami`.
     Whoami {
         address: String,
@@ -238,6 +270,27 @@ fn parse_gid(hex_str: &str) -> Result<GroupId, String> {
         .try_into()
         .map_err(|_| format!("group id must be 32 bytes: {hex_str}"))?;
     Ok(GroupId(arr))
+}
+
+/// Parse a 32-byte id written as exactly 64 lowercase hex digits. The error does not repeat the
+/// input, whose size is the caller's choice.
+fn parse_id(s: &str) -> Result<[u8; 32], String> {
+    let bad = || "the id must be 64 lowercase hex digits".to_string();
+    let plain = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if s.len() != 64 || !s.bytes().all(plain) {
+        return Err(bad());
+    }
+    let mut id = [0u8; 32];
+    hex::decode_to_slice(s, &mut id).map_err(|_| bad())?;
+    Ok(id)
+}
+
+/// Run `op` on a parsed id: `Ok`, or the reason as an `Error`.
+fn on_id(id: &str, op: impl FnOnce([u8; 32]) -> Result<(), crate::DaemonError>) -> Response {
+    match parse_id(id).and_then(|id| op(id).map_err(|e| e.to_string())) {
+        Ok(()) => Response::Ok,
+        Err(message) => Response::Error { message },
+    }
 }
 
 /// Parse a 32-byte token hash from hex (INVITE-S2 / CONNECT-S1 inbox key).
@@ -583,6 +636,20 @@ pub fn handle_request(daemon: &mut MemberDaemon, req: Request) -> Response {
                 message: e.to_string(),
             },
         },
+        Request::ListInvitations => Response::Invitations {
+            invitations: daemon
+                .list_invitations()
+                .into_iter()
+                .map(|i| InvitationView {
+                    id: hex::encode(i.id),
+                    group: hex::encode(i.group.0),
+                    from: format!("0x{}", hex::encode(i.from.0)),
+                })
+                .collect(),
+        },
+        Request::AcceptInvitation { id } => on_id(&id, |id| daemon.accept_invitation(id)),
+        Request::DropInvitation { id } => on_id(&id, |id| daemon.drop_invitation(id)),
+        Request::LeaveGroup { group } => on_id(&group, |g| daemon.leave_group(GroupId(g))),
         Request::Whoami => Response::Whoami {
             address: format!("0x{}", hex::encode(daemon.owner().0)),
         },

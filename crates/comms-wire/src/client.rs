@@ -78,6 +78,8 @@ pub struct RelayClient {
     deliver_rx: Mutex<mpsc::UnboundedReceiver<(Option<u64>, Envelope)>>,
     /// Arrival numbers of tracked deliveries handed out and not yet acknowledged.
     unacked: Mutex<Vec<u64>>,
+    /// Whether the relay agreed to tracked delivery on this session.
+    tracked: AtomicBool,
     notify_rx: Mutex<mpsc::UnboundedReceiver<NotifyPush>>,
 }
 
@@ -218,6 +220,7 @@ impl RelayClient {
             resp_rx: Mutex::new(resp_rx),
             deliver_rx: Mutex::new(deliver_rx),
             unacked: Mutex::new(Vec::new()),
+            tracked: AtomicBool::new(false),
             notify_rx: Mutex::new(notify_rx),
         };
         match client.next_response().await {
@@ -494,11 +497,38 @@ impl RelayClient {
 
     /// Await the next server-pushed envelope (a fanned-out message for this wallet).
     pub async fn next_delivered(&self) -> Option<Envelope> {
-        let (arrival, env) = self.deliver_rx.lock().await.recv().await?;
+        let (arrival, env) = self.next_unclaimed().await?;
+        self.claim(arrival).await;
+        Some(env)
+    }
+
+    /// [`next_delivered`](Self::next_delivered) with the delivery's arrival number (`None` when
+    /// the session is untracked), and without counting it as handed out: unless
+    /// [`claim`](Self::claim)ed it is never acknowledged, so a tracking relay keeps it.
+    pub async fn next_unclaimed(&self) -> Option<(Option<u64>, Envelope)> {
+        self.deliver_rx.lock().await.recv().await
+    }
+
+    /// Count a delivery of [`next_unclaimed`](Self::next_unclaimed) as handed out, so the next
+    /// [`ack_delivered`](Self::ack_delivered) covers it.
+    pub async fn claim(&self, arrival: Option<u64>) {
         if let Some(a) = arrival {
             self.unacked.lock().await.push(a);
         }
-        Some(env)
+    }
+
+    /// Ask a tracking relay to send everything it still keeps for this wallet once more, in
+    /// arrival order. What was pushed but not read yet is dropped here first, because it comes
+    /// again. `Ok(false)` on an untracked session, where nothing is dropped or sent.
+    pub async fn redeliver(&self) -> Result<bool, WsError> {
+        if !self.tracked.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        {
+            let mut rx = self.deliver_rx.lock().await;
+            while rx.try_recv().is_ok() {}
+        }
+        self.enable_delivery_acks().await
     }
 
     /// GC-1 review P2: ask the relay to track deliveries for this session. Call it right after
@@ -508,7 +538,10 @@ impl RelayClient {
     pub async fn enable_delivery_acks(&self) -> Result<bool, WsError> {
         self.send_frame(ClientFrame::EnableDeliveryAcks)?;
         match self.next_response().await {
-            Some(ServerFrame::Ack { .. }) => Ok(true),
+            Some(ServerFrame::Ack { .. }) => {
+                self.tracked.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
             // A relay that predates tracked delivery cannot decode the frame.
             Some(ServerFrame::Error { .. }) => Ok(false),
             None => Err(WsError::Closed),

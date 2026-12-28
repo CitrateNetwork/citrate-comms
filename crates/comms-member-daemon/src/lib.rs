@@ -24,6 +24,8 @@ use comms_proto::{
     RoleAssertion, WalletAddress,
 };
 
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub mod client;
@@ -63,6 +65,47 @@ pub enum DaemonError {
     /// after the cutoff, or a suite citrate-comms does not use).
     #[error("{0}")]
     SuitePolicy(#[from] PolicyRefusal),
+    /// No invitation with this id waits (any more).
+    #[error("no such invitation: {0}")]
+    NoInvitation(String),
+}
+
+/// Why a Welcome was not joined.
+enum JoinFailure {
+    /// A reason that can pass (the relay is away, the disk is full): the Welcome is worth
+    /// another try.
+    Later(DaemonError),
+    /// It can never work.
+    Never(DaemonError),
+}
+
+impl JoinFailure {
+    fn into_error(self) -> DaemonError {
+        match self {
+            JoinFailure::Later(e) | JoinFailure::Never(e) => e,
+        }
+    }
+}
+
+/// An invitation that waits: a Welcome for a group this member is not in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitation {
+    /// See [`invitation_id`].
+    pub id: [u8; 32],
+    pub group: GroupId,
+    /// The sender the relay names. [`MemberDaemon::accept_invitation`] compares it with the
+    /// authenticated MLS sender before it joins.
+    pub from: WalletAddress,
+}
+
+/// The id of an invitation: SHA-256 of the group id, the sender's address and the Welcome as
+/// the relay delivered it. The same invitation keeps its id over restarts and resends.
+fn invitation_id(e: &Envelope) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(e.group_id.0);
+    h.update(e.sender.0);
+    h.update(&e.ciphertext);
+    h.finalize().into()
 }
 
 /// A member of a group as the daemon tracks it: the wallet, the MLS signature pubkey (to map to a
@@ -145,9 +188,36 @@ struct GroupState {
     /// L4-WP05: the epoch this member last re-sent its names in (in memory only), so the
     /// re-send for late joiners goes out at most once per epoch.
     names_sent_epoch: Option<u64>,
+    /// The id of the invitation this member joined by, if it was one.
+    invitation: Option<[u8; 32]>,
+    /// Members who asked to leave and are still in the MLS tree. They are off `members` already.
+    leaving: Vec<persist::Leaving>,
+    /// The Commit that removes `leaving`, made and stored but not yet taken by the relay. The
+    /// group moves on here only once it was (see [`MemberDaemon::send_unsent_commit`]).
+    unsent_commit: Option<Vec<u8>>,
 }
 
 impl GroupState {
+    fn new(
+        id: GroupId,
+        name: String,
+        handle: GroupHandle,
+        epoch: u64,
+        members: Vec<MemberInfo>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            handle,
+            epoch,
+            members,
+            names_sent_epoch: None,
+            invitation: None,
+            leaving: Vec::new(),
+            unsent_commit: None,
+        }
+    }
+
     /// The delivery recipients for a message sent by `sender` (everyone but the sender).
     fn recipients(&self, sender: WalletAddress) -> Vec<WalletAddress> {
         self.members
@@ -198,6 +268,20 @@ pub struct MemberDaemon {
     consumed: std::collections::BTreeMap<GroupId, ConsumedWindow>,
     /// Envelopes dropped on receipt, by reason.
     drops: DeliveryDrops,
+    /// Ids of invitations that were dropped (or could never work), oldest first, bounded by
+    /// [`DROPPED_CAP`]: the same one is never listed again, however often it is sent.
+    /// Persisted.
+    dropped: Vec<[u8; 32]>,
+    /// Groups with mail that was left at the relay: invitations beyond [`INVITATION_CAP`], what
+    /// is sent to a group while its invitation waits, and invitations to a group this member is
+    /// in. In memory only: a new session is sent all of it again.
+    left_at_relay: BTreeSet<GroupId>,
+    /// A join, a drop or a leave changed what is wanted of `left_at_relay`: ask for it again.
+    ask_again: bool,
+    /// Messages a [`Self::leave_group`] that failed had already read; the next poll returns them.
+    read_ahead: Vec<Msg>,
+    /// See [`LEAVE_TURN_MS`]. Tests shorten it.
+    leave_turn_ms: u64,
 }
 
 /// Per-group window of consumed envelopes: `group_seq -> BLAKE3(ciphertext)` (comms #55).
@@ -245,12 +329,13 @@ pub struct DeliveryDrops {
 }
 
 /// What [`MemberDaemon::rehydrate`] rebuilds from a state file: the MLS member, the groups, the
-/// inbox and the per-group consumed marks.
+/// inbox, the per-group consumed marks and the ids of dropped invitations.
 type Rehydrated = (
     MlsMember,
     Vec<GroupState>,
     Vec<Envelope>,
     std::collections::BTreeMap<GroupId, ConsumedWindow>,
+    Vec<[u8; 32]>,
 );
 
 /// Upper bound on [`MemberDaemon::grant_log`].
@@ -411,8 +496,21 @@ fn next_name_at(g: &GroupState, subject: WalletAddress, kind: names::NameKind, n
 }
 
 /// Upper bound on [`MemberDaemon::inbox`]: oldest envelopes beyond it are dropped, so a group that is
-/// never polled cannot grow the daemon's memory without bound.
+/// never polled cannot grow the daemon's memory without bound. Invitations are not counted and
+/// never dropped for it; they have their own bound.
 const INBOX_CAP: usize = 4096;
+
+/// How many invitations wait here. Later ones are left at the relay until one is gone.
+const INVITATION_CAP: usize = 256;
+
+/// Upper bound on [`MemberDaemon::dropped`].
+const DROPPED_CAP: usize = 4096;
+
+/// A member who leaves cannot commit their own removal (an MLS rule), so another member does,
+/// after a poll. The group's owner does it at once; the others wait, each this long after the one
+/// before in address order, and only commit if nobody has. If two commit all the same, the relay
+/// takes the first and the other member follows it.
+const LEAVE_TURN_MS: u64 = 30_000;
 
 /// Where and how the daemon persists its encrypted state.
 struct PersistCtx {
@@ -506,13 +604,14 @@ impl MemberDaemon {
             None => None,
         };
 
-        let (mut mls, groups, inbox, consumed) = match restored {
+        let (mut mls, groups, inbox, consumed, dropped) = match restored {
             Some(mg) => mg,
             None => (
                 MlsMember::new(&identity).map_err(|e| DaemonError::Mls(e.to_string()))?,
                 Vec::new(),
                 Vec::new(),
                 std::collections::BTreeMap::new(),
+                Vec::new(),
             ),
         };
 
@@ -560,6 +659,11 @@ impl MemberDaemon {
             inbox,
             consumed,
             drops: DeliveryDrops::default(),
+            dropped,
+            left_at_relay: BTreeSet::new(),
+            ask_again: false,
+            read_ahead: Vec::new(),
+            leave_turn_ms: LEAVE_TURN_MS,
         };
         daemon.persist_state()?;
         Ok(daemon)
@@ -583,6 +687,9 @@ impl MemberDaemon {
                 .load_group(&pg.mls_group_id)
                 .map_err(|e| DaemonError::Mls(e.to_string()))?;
             groups.push(GroupState {
+                invitation: pg.invitation,
+                leaving: pg.leaving,
+                unsent_commit: pg.unsent_commit,
                 id: pg.id,
                 name: pg.name,
                 handle,
@@ -604,7 +711,7 @@ impl MemberDaemon {
                 names_sent_epoch: None,
             });
         }
-        Ok((mls, groups, inbox, consumed))
+        Ok((mls, groups, inbox, consumed, state.dropped))
     }
 
     /// Snapshot MLS secrets + the group registry to the encrypted state file. No-op
@@ -640,6 +747,9 @@ impl MemberDaemon {
                         nick_stamp: m.nick_stamp,
                     })
                     .collect(),
+                invitation: g.invitation,
+                leaving: g.leaving.clone(),
+                unsent_commit: g.unsent_commit.clone(),
             })
             .collect();
         let mut state = persist::StateFile::new(
@@ -649,6 +759,7 @@ impl MemberDaemon {
             groups,
         );
         state.inbox = self.inbox.clone();
+        state.dropped = self.dropped.clone();
         state.consumed = self
             .consumed
             .iter()
@@ -725,6 +836,7 @@ impl MemberDaemon {
         new_owner: WalletAddress,
     ) -> Result<(), DaemonError> {
         let me = self.wallet.address();
+        self.send_unsent_commit(gid)?;
         let now = self.tick();
         let gi = self
             .groups
@@ -892,18 +1004,9 @@ impl MemberDaemon {
         self.relay
             .register_group(gid, self.wallet.address(), now)
             .map_err(|e| DaemonError::Relay(e.to_string()))?;
-        self.groups.push(GroupState {
-            id: gid,
-            name,
-            handle,
-            epoch: 0,
-            members: vec![MemberInfo::new(
-                self.wallet.address(),
-                self.mls.sig_pubkey(),
-                Role::Owner,
-            )],
-            names_sent_epoch: None,
-        });
+        let me = MemberInfo::new(self.wallet.address(), self.mls.sig_pubkey(), Role::Owner);
+        self.groups
+            .push(GroupState::new(gid, name, handle, 0, vec![me]));
         self.persist_state()?;
         Ok(gid)
     }
@@ -931,34 +1034,21 @@ impl MemberDaemon {
     /// signature keys or roles). After this the member can decrypt group messages and address its own.
     pub fn join_group(&mut self, gid: GroupId, name: impl Into<String>) -> Result<(), DaemonError> {
         // The Welcome was delivered to this member's mailbox when the owner onboarded them.
-        let mut all = self.take_inbox();
-        let pos = all
-            .iter()
-            .position(|e| e.kind == EnvelopeKind::Welcome && e.group_id == gid);
-        let welcome = match pos {
-            Some(i) => all.remove(i),
-            None => {
-                self.stash(all);
-                return Err(DaemonError::Relay(format!(
+        self.receive();
+        let welcome = self
+            .waiting()
+            .find(|e| e.group_id == gid)
+            .cloned()
+            .ok_or_else(|| {
+                DaemonError::Relay(format!(
                     "no pending welcome for group {}",
                     hex::encode(gid.0)
-                )));
-            }
-        };
-        // Everything else that was fetched stays buffered for the op that consumes it.
-        self.stash(all);
-        match self.join_with_welcome(gid, &welcome.ciphertext, name.into()) {
-            Ok(()) => {
-                self.mark_consumed(&welcome);
-                Ok(())
-            }
-            Err(e) => {
-                // Keep the Welcome so a retry (e.g. after a transient relay error fetching the
-                // tree) can still use it.
-                self.stash(vec![welcome]);
-                Err(e)
-            }
-        }
+                ))
+            })?;
+        // On an error the Welcome stays where it is, so a retry (e.g. after a transient relay
+        // error fetching the tree) can still use it.
+        self.join_with_welcome(&welcome, name.into(), false)
+            .map_err(JoinFailure::into_error)
     }
 
     /// **Headless join.** Join EVERY group this member has a pending Welcome for, without the caller
@@ -970,79 +1060,169 @@ impl MemberDaemon {
     /// Only an owner/admin of a group can produce a Welcome for it (the relay enforces that), so
     /// this admits the member to nothing a group's own owner did not choose.
     pub fn join_pending(&mut self) -> Result<Vec<GroupId>, DaemonError> {
-        let all = self.take_inbox();
+        self.receive();
+        let all: Vec<Envelope> = self.waiting().cloned().collect();
         let mut joined: Vec<GroupId> = Vec::new();
-        let mut rest = Vec::new();
         let mut first_err = None;
         for e in all {
-            let candidate = e.kind == EnvelopeKind::Welcome
-                && !joined.contains(&e.group_id)
-                && !self.groups.iter().any(|g| g.id == e.group_id);
-            if !candidate {
-                rest.push(e);
+            if joined.contains(&e.group_id) {
                 continue;
             }
-            match self.join_with_welcome(e.group_id, &e.ciphertext, String::new()) {
-                Ok(()) => {
-                    self.mark_consumed(&e);
-                    joined.push(e.group_id)
-                }
-                // A Welcome we cannot process is not retried forever; surface the first failure
-                // if nothing at all could be joined.
-                Err(err) => {
-                    first_err.get_or_insert(err);
+            match self.join_with_welcome(&e, String::new(), false) {
+                Ok(()) => joined.push(e.group_id),
+                // A Welcome that can never work is not retried forever; surface the first
+                // failure if nothing at all could be joined.
+                Err(why) => {
+                    if matches!(why, JoinFailure::Never(_)) {
+                        self.discard_invitation(invitation_id(&e));
+                    }
+                    first_err.get_or_insert(why.into_error());
                 }
             }
         }
-        self.stash(rest);
         match (joined.is_empty(), first_err) {
             (true, Some(err)) => Err(err),
             _ => Ok(joined),
         }
     }
 
-    /// Record that `e` was consumed (comms #51 item 1), and persist the mark.
-    fn mark_consumed(&mut self, e: &Envelope) {
-        if e.group_seq.is_some() {
-            record_consumed(self.consumed.entry(e.group_id).or_default(), e);
-            if let Err(err) = self.persist_state() {
-                eprintln!("member-daemon: could not persist the consumed mark, will retry: {err}");
-            }
+    /// The invitations that wait, oldest first: Welcomes for groups this member is not in.
+    fn waiting(&self) -> impl Iterator<Item = &Envelope> {
+        self.inbox.iter().filter(|e| {
+            e.kind == EnvelopeKind::Welcome && !self.groups.iter().any(|g| g.id == e.group_id)
+        })
+    }
+
+    /// Every invitation that waits, the oldest first. Fetches what the relay has, like a poll,
+    /// and joins nothing: no Welcome is opened, so its key package stays unused.
+    pub fn list_invitations(&mut self) -> Vec<Invitation> {
+        self.receive();
+        self.waiting()
+            .map(|e| Invitation {
+                id: invitation_id(e),
+                group: e.group_id,
+                from: e.sender,
+            })
+            .collect()
+    }
+
+    /// Join by exactly the invitation `id`. The sender the relay named and the group id are
+    /// compared with the verified Welcome first; if one differs nothing is joined and the
+    /// invitation is thrown away, as is any that can never work. After a failure that can pass
+    /// it still waits. The group is on disk before this returns; asked again for the invitation
+    /// it joined by, it is `Ok` again.
+    pub fn accept_invitation(&mut self, id: [u8; 32]) -> Result<(), DaemonError> {
+        if self.groups.iter().any(|g| g.invitation == Some(id)) {
+            return Ok(());
         }
+        self.receive();
+        let welcome = self
+            .waiting()
+            .find(|e| invitation_id(e) == id)
+            .cloned()
+            .ok_or_else(|| DaemonError::NoInvitation(hex::encode(id)))?;
+        self.join_with_welcome(&welcome, String::new(), true)
+            .map_err(|why| {
+                if matches!(why, JoinFailure::Never(_)) {
+                    self.discard_invitation(id);
+                }
+                why.into_error()
+            })
+    }
+
+    /// Throw the invitation `id` away unread, for good. The relay was told it may delete its
+    /// copy when the invitation was fetched and stored; the sender is told nothing. `Ok` for an
+    /// id that does not wait.
+    pub fn drop_invitation(&mut self, id: [u8; 32]) -> Result<(), DaemonError> {
+        if !self.waiting().any(|e| invitation_id(e) == id) {
+            return Ok(());
+        }
+        let before = (self.inbox.clone(), self.dropped.clone());
+        self.forget_invitations(|_, i| i == id);
+        self.persist_state().inspect_err(|_| {
+            (self.inbox, self.dropped) = before;
+        })
+    }
+
+    /// [`Self::drop_invitation`] for one that can never work; a failed write is logged.
+    fn discard_invitation(&mut self, id: [u8; 32]) {
+        self.forget_invitations(|_, i| i == id);
+        if let Err(e) = self.persist_state() {
+            eprintln!("member-daemon: could not persist a discarded invitation, will retry: {e}");
+        }
+    }
+
+    /// Take the Welcomes `gone` picks (by group and id) out of the inbox and remember their ids.
+    fn forget_invitations(&mut self, gone: impl Fn(GroupId, [u8; 32]) -> bool) {
+        let dropped = &mut self.dropped;
+        self.inbox.retain(|e| {
+            if e.kind != EnvelopeKind::Welcome {
+                return true;
+            }
+            let id = invitation_id(e);
+            if !gone(e.group_id, id) {
+                return true;
+            }
+            remember_dropped(dropped, id);
+            false
+        });
+        self.ask_again = true;
     }
 
     /// Process one Welcome: fetch the group's public ratchet tree, join the MLS group, and record
     /// the roster from the relay (addresses only — a joiner is not the admin, so it does not learn
-    /// others' signature keys or roles).
+    /// others' signature keys or roles), less anyone who is not in the MLS tree. `checked`: join
+    /// only if the envelope's sender and group are the ones inside the Welcome. Other Welcomes
+    /// for the group are thrown away. On a failure everything is as before.
     fn join_with_welcome(
         &mut self,
-        gid: GroupId,
-        welcome: &[u8],
+        e: &Envelope,
         name: String,
-    ) -> Result<(), DaemonError> {
-        let me = self.wallet.address();
+        checked: bool,
+    ) -> Result<(), JoinFailure> {
+        use JoinFailure::{Later, Never};
+        let (gid, me) = (e.group_id, self.wallet.address());
+        // Everything the relay has to say comes first: once the Welcome is opened nothing
+        // depends on the relay any more.
         let tree = self
             .relay
             .ratchet_tree(gid)
-            .map_err(DaemonError::Relay)?
-            .ok_or_else(|| DaemonError::Relay("group has no ratchet tree".into()))?;
+            .map_err(|e| Later(DaemonError::Relay(e)))?
+            .ok_or_else(|| Later(DaemonError::Relay("group has no ratchet tree".into())))?;
         // Owner decision 8: never join a classic group after the cutoff. Checked before OpenMLS
         // stages the group into the keystore.
-        let cp = comms_core::mls::join_message_ciphersuite(welcome)
-            .map_err(|e| DaemonError::Mls(e.to_string()))?;
-        self.policy.check_group(cp, wall_ms())?;
-        let handle = self
-            .mls
-            .join(welcome, &tree)
-            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        let cp = comms_core::mls::join_message_ciphersuite(&e.ciphertext)
+            .map_err(|e| Never(DaemonError::Mls(e.to_string())))?;
+        self.policy
+            .check_group(cp, wall_ms())
+            .map_err(|e| Never(e.into()))?;
+        let roster = match self.relay.group_members(gid) {
+            Ok(r) => r.unwrap_or_default(),
+            // The invitation was taken back: this member was removed before it joined.
+            Err(e) if not_a_member(&e) => return Err(Never(DaemonError::Relay(e))),
+            Err(e) => return Err(Later(DaemonError::Relay(e))),
+        };
+        let before = zeroize::Zeroizing::new(
+            self.mls
+                .snapshot_storage()
+                .map_err(|e| Later(DaemonError::Mls(e.to_string())))?,
+        );
+        let handle = match self.mls.join_if(&e.ciphertext, &tree, |origin| {
+            !checked
+                || (origin.sender_identity == e.sender.0
+                    && *blake3::hash(&origin.group_id).as_bytes() == gid.0)
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                self.restore_mls(&before);
+                return Err(Never(DaemonError::Mls(e.to_string())));
+            }
+        };
         let epoch = handle.epoch();
-        let member_addrs = self
-            .relay
-            .group_members(gid)
-            .map_err(DaemonError::Relay)?
-            .unwrap_or_default();
-        let members = member_addrs
+        let inside = handle.member_identities();
+        let members = roster
             .into_iter()
+            .filter(|w| inside.iter().any(|m| m[..] == w.0))
             .map(|w| {
                 let sig = if w == me {
                     self.mls.sig_pubkey()
@@ -1052,15 +1232,243 @@ impl MemberDaemon {
                 MemberInfo::new(w, sig, Role::Member)
             })
             .collect();
-        self.groups.push(GroupState {
-            id: gid,
-            name,
-            handle,
-            epoch,
-            members,
-            names_sent_epoch: None,
-        });
-        self.persist_state()?;
+        let undo = (self.inbox.clone(), self.dropped.clone());
+        let id = invitation_id(e);
+        let mut group = GroupState::new(gid, name, handle, epoch, members);
+        group.invitation = Some(id);
+        self.groups.push(group);
+        self.inbox
+            .retain(|w| w.kind != EnvelopeKind::Welcome || invitation_id(w) != id);
+        self.forget_invitations(|g, _| g == gid);
+        record_consumed(self.consumed.entry(gid).or_default(), e);
+        if let Err(err) = self.persist_state() {
+            self.groups.pop();
+            (self.inbox, self.dropped) = undo;
+            self.restore_mls(&before);
+            return Err(Later(err));
+        }
+        Ok(())
+    }
+
+    /// Put the MLS keystore back to a snapshot of its own taken a moment ago.
+    fn restore_mls(&mut self, before: &[u8]) {
+        match MlsMember::restore(&self.wallet.address().0, &self.mls.sig_pubkey(), before) {
+            Ok(m) => self.mls = m,
+            Err(e) => eprintln!("member-daemon: could not undo an MLS change: {e}"),
+        }
+    }
+
+    /// Leave `gid`: ask the others to take this member out, then delete what is held of the
+    /// group here. They stop showing and addressing it when they read the request, and one of
+    /// them commits the removal, which gives the group new keys (see [`LEAVE_TURN_MS`]).
+    ///
+    /// The owner cannot leave while others are in the group: its role would go with it. It
+    /// hands the group over first ([`Self::transfer_ownership`]). If the request cannot be
+    /// sent, this is an error and the member is still in the group.
+    pub fn leave_group(&mut self, gid: GroupId) -> Result<(), DaemonError> {
+        let me = self.wallet.address();
+        let mut asked_at = None;
+        // The request is read only by members in the same epoch. If a Commit got to the relay
+        // before it, ask once more in the new epoch.
+        for _ in 0..4 {
+            self.read_ahead(gid)?;
+            self.send_unsent_commit(gid)?;
+            let now = self.tick();
+            let mls = &self.mls;
+            let g = self
+                .groups
+                .iter_mut()
+                .find(|g| g.id == gid)
+                .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+            let recipients = g.recipients(me);
+            if recipients.is_empty() || asked_at == Some(g.epoch) {
+                break;
+            }
+            if g.handle.owner() == Some(me.0) {
+                return Err(DaemonError::Rbac(
+                    "the owner cannot leave while others are in the group; transfer it first"
+                        .into(),
+                ));
+            }
+            let request = g
+                .handle
+                .request_leave(mls)
+                .map_err(|e| DaemonError::Mls(e.to_string()))?;
+            let epoch = g.epoch;
+            // As in `send`: the used generation is on disk before the relay sees the message.
+            self.persist_state()?;
+            let sent = self.relay.submit_as(
+                me,
+                Envelope {
+                    group_id: gid,
+                    epoch: EpochId(epoch),
+                    kind: EnvelopeKind::Proposal,
+                    sender: me,
+                    recipients,
+                    ciphertext: request,
+                    group_seq: None,
+                },
+                now,
+            );
+            match sent {
+                Ok(_) => asked_at = Some(epoch),
+                // Taken out by somebody else already: there is nothing to ask for.
+                Err(_) if matches!(self.relay.group_members(gid), Err(e) if not_a_member(&e)) => {
+                    break
+                }
+                Err(e) => return Err(DaemonError::Relay(e)),
+            }
+        }
+        self.delete_group(gid)
+    }
+
+    /// Read everything that waits for `gid` and keep the messages for the next poll.
+    fn read_ahead(&mut self, gid: GroupId) -> Result<(), DaemonError> {
+        loop {
+            match self.poll_waiting(gid) {
+                Ok(msgs) => {
+                    self.read_ahead.extend(msgs);
+                    return Ok(());
+                }
+                // One envelope could not be read and is gone; go on with the rest.
+                Err(e @ (DaemonError::Mls(_) | DaemonError::BadUtf8)) => {
+                    eprintln!("member-daemon: skipped while leaving: {e}");
+                    if !self.inbox.iter().any(|m| m.group_id == gid) {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Delete everything held of `gid`, in memory, in the keystore and on disk. If the disk
+    /// refuses, the group is still there.
+    fn delete_group(&mut self, gid: GroupId) -> Result<(), DaemonError> {
+        let gi = self
+            .groups
+            .iter()
+            .position(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let before = zeroize::Zeroizing::new(
+            self.mls
+                .snapshot_storage()
+                .map_err(|e| DaemonError::Mls(e.to_string()))?,
+        );
+        let mls_id = self.groups[gi].handle.group_id();
+        self.groups[gi]
+            .handle
+            .delete(&self.mls)
+            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        let mut group = self.groups.remove(gi);
+        let undo = (
+            self.inbox.clone(),
+            self.dropped.clone(),
+            self.consumed.remove(&gid),
+        );
+        self.inbox.retain(|e| e.group_id != gid);
+        if let Some(id) = group.invitation {
+            remember_dropped(&mut self.dropped, id);
+        }
+        if let Err(e) = self.persist_state() {
+            self.restore_mls(&before);
+            group.handle = self
+                .mls
+                .load_group(&mls_id)
+                .map_err(|e| DaemonError::Mls(e.to_string()))?;
+            self.groups.insert(gi, group);
+            (self.inbox, self.dropped) = (undo.0, undo.1);
+            self.consumed.extend(undo.2.map(|w| (gid, w)));
+            return Err(e);
+        }
+        self.read_ahead.retain(|m| m.group != gid);
+        self.ask_again = true;
+        Ok(())
+    }
+
+    /// Commit the removal of members who asked to leave `gid`, if it is this member's turn
+    /// ([`LEAVE_TURN_MS`]). A plain Commit: recipients come from the MLS
+    /// tree, not from the relay's routing roster, so nobody addresses who left any more.
+    fn finish_leaves(&mut self, gid: GroupId) -> Result<(), DaemonError> {
+        self.send_unsent_commit(gid)?;
+        let me = self.wallet.address();
+        let (mls, turn_ms) = (&self.mls, self.leave_turn_ms);
+        let g = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == gid)
+            .ok_or_else(|| DaemonError::NoGroup(hex::encode(gid.0)))?;
+        let owner = g.handle.owner();
+        let before_me = g
+            .members
+            .iter()
+            .map(|m| (Some(m.wallet.0) != owner, m.wallet.0))
+            .filter(|m| *m < (Some(me.0) != owner, me.0))
+            .count() as u64;
+        let now = wall_ms();
+        if !g
+            .leaving
+            .iter()
+            .any(|l| now.saturating_sub(l.since_ms) >= before_me * turn_ms)
+        {
+            return Ok(());
+        }
+        let keys: Vec<Vec<u8>> = g.leaving.iter().map(|l| l.leaf_key.clone()).collect();
+        let commit = g
+            .handle
+            .stage_removal(mls, &keys)
+            .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        g.unsent_commit = Some(commit);
+        if let Err(e) = self.persist_state() {
+            self.drop_unsent_commit(gid)?;
+            return Err(e);
+        }
+        self.send_unsent_commit(gid)
+    }
+
+    /// Give the relay the removal Commit of `gid` that it has not confirmed, if there is one,
+    /// and move on to the new epoch once it has. Sending the same Commit twice is safe (the
+    /// relay answers the second as the first), so a lost answer or a restart is made good here.
+    fn send_unsent_commit(&mut self, gid: GroupId) -> Result<(), DaemonError> {
+        let me = self.wallet.address();
+        let Some(g) = self.groups.iter().find(|g| g.id == gid) else {
+            return Err(DaemonError::NoGroup(hex::encode(gid.0)));
+        };
+        let Some(commit) = g.unsent_commit.clone() else {
+            return Ok(());
+        };
+        let (epoch, recipients) = (g.epoch + 1, g.recipients(me));
+        let now = self.tick();
+        match submit_commit(self.relay.as_mut(), gid, me, epoch, commit, recipients, now) {
+            Ok(()) => {}
+            // Another member's Commit was first. It is in the mailbox and the next poll follows
+            // it; whoever is still in the tree then is removed anew.
+            Err(DaemonError::Relay(e)) if epoch_taken(&e) => {
+                self.drop_unsent_commit(gid)?;
+                return self.persist_state();
+            }
+            Err(e) => return Err(e),
+        }
+        let mls = &self.mls;
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+            g.handle
+                .merge_pending(mls)
+                .map_err(|e| DaemonError::Mls(e.to_string()))?;
+            g.epoch = g.handle.epoch();
+            g.unsent_commit = None;
+            reconcile_roster(g);
+        }
+        self.persist_state()
+    }
+
+    fn drop_unsent_commit(&mut self, gid: GroupId) -> Result<(), DaemonError> {
+        let mls = &self.mls;
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+            g.unsent_commit = None;
+            g.handle
+                .discard_pending(mls)
+                .map_err(|e| DaemonError::Mls(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -1071,46 +1479,108 @@ impl MemberDaemon {
     /// is the relay told it may delete them, so a crash or a dropped socket anywhere in between
     /// leaves the relay's copy in place and it is sent again.
     fn take_inbox(&mut self) -> Vec<Envelope> {
+        self.receive();
+        std::mem::take(&mut self.inbox)
+    }
+
+    /// Fetch what the relay has delivered into the inbox.
+    ///
+    /// Some of it is left at the relay, to be sent again when it can be used: invitations beyond
+    /// [`INVITATION_CAP`], so none that waits is pushed out; what is sent to a group whose
+    /// invitation waits, so whoever accepts later can follow the group from there; and
+    /// invitations to a group this member is in, for after it left.
+    fn receive(&mut self) {
         let me = self.wallet.address();
-        let mut fresh = self.relay.fetch(&me);
+        if std::mem::take(&mut self.ask_again) && !self.left_at_relay.is_empty() {
+            match self.relay.redeliver() {
+                Ok(()) => self.left_at_relay.clear(),
+                Err(e) => {
+                    self.ask_again = true;
+                    eprintln!("member-daemon: could not ask the relay again, will retry: {e}");
+                }
+            }
+        }
+        let joined: BTreeSet<GroupId> = self.groups.iter().map(|g| g.id).collect();
+        let used: BTreeSet<[u8; 32]> = self.groups.iter().filter_map(|g| g.invitation).collect();
+        let mut held: BTreeSet<[u8; 32]> = self.waiting().map(invitation_id).collect();
+        let mut later: BTreeSet<GroupId> = self.waiting().map(|e| e.group_id).collect();
+        later.extend(&self.left_at_relay);
+        let (left, consumed, dropped) = (&mut self.left_at_relay, &self.consumed, &self.dropped);
+        let known = |e: &Envelope, id: &[u8; 32]| {
+            is_copy(consumed.get(&e.group_id), e) || used.contains(id) || dropped.contains(id)
+        };
+        let mut count = held.len();
+        let mut fresh = self.relay.fetch_if(&me, &mut |e| {
+            let gid = e.group_id;
+            let is_member = joined.contains(&gid);
+            let take = if e.kind == EnvelopeKind::Welcome {
+                let id = invitation_id(e);
+                if known(e, &id) || held.contains(&id) {
+                    return true;
+                }
+                let room = !is_member && count < INVITATION_CAP;
+                if room {
+                    held.insert(id);
+                    count += 1;
+                }
+                later.insert(gid);
+                room
+            } else {
+                is_member || !later.contains(&gid)
+            };
+            if !take {
+                left.insert(gid);
+            }
+            take
+        });
         // comms #51 item 1: drop copies the relay resent (no ack reached it): already consumed,
-        // already in the inbox, or twice in this batch. The ack below still covers them.
-        let acked_copies = !fresh.is_empty();
-        let mut seen: std::collections::BTreeSet<(GroupId, u64, [u8; 32])> = self
+        // already in the inbox, or twice in this batch. The ack below still covers them. Of two
+        // in this batch the later one stays: it came in the relay's order, with everything the
+        // relay still keeps for this member.
+        let to_ack = !fresh.is_empty();
+        let mut seen: BTreeSet<(GroupId, u64, [u8; 32])> = self
             .inbox
             .iter()
             .filter_map(|e| e.group_seq.map(|s| (e.group_id, s, ct_hash(e))))
             .collect();
+        let mut seen_ids: BTreeSet<[u8; 32]> = self.waiting().map(invitation_id).collect();
         let before = fresh.len();
-        fresh.retain(|e| match e.group_seq {
-            Some(s) => {
-                !is_copy(self.consumed.get(&e.group_id), e)
-                    && seen.insert((e.group_id, s, ct_hash(e)))
+        fresh.reverse();
+        fresh.retain(|e| {
+            if e.kind == EnvelopeKind::Welcome {
+                let id = invitation_id(e);
+                if known(e, &id) || !seen_ids.insert(id) {
+                    return false;
+                }
             }
-            None => true,
+            match e.group_seq {
+                Some(s) => {
+                    !is_copy(consumed.get(&e.group_id), e)
+                        && seen.insert((e.group_id, s, ct_hash(e)))
+                }
+                None => true,
+            }
         });
+        fresh.reverse();
         let copies = (before - fresh.len()) as u64;
         if copies > 0 {
             self.drops.copies += copies;
             eprintln!("member-daemon: dropped {copies} resent cop(ies) of consumed or held mail");
         }
-        if fresh.is_empty() && acked_copies {
+        // Mail for a group that is neither joined nor waiting could never be used.
+        fresh.retain(|e| e.kind == EnvelopeKind::Welcome || joined.contains(&e.group_id));
+        if !fresh.is_empty() {
+            self.inbox.extend(fresh);
+            if let Err(e) = self.persist_state() {
+                eprintln!("member-daemon: inbox not persisted, not acknowledging: {e}");
+                return;
+            }
+        }
+        if to_ack {
             if let Err(e) = self.relay.ack_delivered() {
                 eprintln!("member-daemon: relay ack failed, it will resend: {e}");
             }
         }
-        if !fresh.is_empty() {
-            self.inbox.extend(fresh);
-            match self.persist_state() {
-                Ok(()) => {
-                    if let Err(e) = self.relay.ack_delivered() {
-                        eprintln!("member-daemon: relay ack failed, it will resend: {e}");
-                    }
-                }
-                Err(e) => eprintln!("member-daemon: inbox not persisted, not acknowledging: {e}"),
-            }
-        }
-        std::mem::take(&mut self.inbox)
     }
 
     /// Put fetched-but-unconsumed envelopes back, keeping only those a later op can still use: any
@@ -1124,11 +1594,18 @@ impl MemberDaemon {
         let groups = &self.groups;
         let before = self.inbox.len();
         self.inbox.extend(envs.into_iter().filter(|e| {
-            groups.iter().any(|g| g.id == e.group_id) || e.kind == EnvelopeKind::Welcome
+            let joined = groups.iter().any(|g| g.id == e.group_id);
+            joined != (e.kind == EnvelopeKind::Welcome)
         }));
-        if self.inbox.len() > INBOX_CAP {
-            let excess = self.inbox.len() - INBOX_CAP;
-            self.inbox.drain(..excess);
+        let mail = |e: &Envelope| e.kind != EnvelopeKind::Welcome;
+        let mut excess = self.inbox.iter().filter(|e| mail(e)).count();
+        excess = excess.saturating_sub(INBOX_CAP);
+        if excess > 0 {
+            self.inbox.retain(|e| {
+                let drop = excess > 0 && mail(e);
+                excess -= usize::from(drop);
+                !drop
+            });
         }
         if self.inbox.len() != before {
             if let Err(e) = self.persist_state() {
@@ -1220,7 +1697,12 @@ impl MemberDaemon {
             .group_members(gid)
             .map_err(DaemonError::Relay)?
             .unwrap_or_default();
-        let recipients: Vec<WalletAddress> = members.into_iter().filter(|a| *a != joiner).collect();
+        // The relay's roster is for routing; who is in the MLS tree is a member.
+        let inside = handle.member_identities();
+        let recipients: Vec<WalletAddress> = members
+            .into_iter()
+            .filter(|a| *a != joiner && inside.iter().any(|m| m[..] == a.0))
+            .collect();
         submit_commit(
             self.relay.as_mut(),
             gid,
@@ -1237,14 +1719,13 @@ impl MemberDaemon {
             .map(|w| MemberInfo::new(*w, Vec::new(), Role::Member))
             .collect();
         member_infos.push(MemberInfo::new(joiner, self.mls.sig_pubkey(), Role::Member));
-        self.groups.push(GroupState {
-            id: gid,
-            name: name.into(),
+        self.groups.push(GroupState::new(
+            gid,
+            name.into(),
             handle,
-            epoch: commit_epoch,
-            members: member_infos,
-            names_sent_epoch: None,
-        });
+            commit_epoch,
+            member_infos,
+        ));
         self.persist_state()?;
         Ok(())
     }
@@ -1259,6 +1740,8 @@ impl MemberDaemon {
     ) -> Result<AddResult, DaemonError> {
         let owner = self.wallet.address();
         self.admit_group_suite(gid)?;
+        // Somebody who left and is invited again must be out of the tree first.
+        self.finish_leaves(gid)?;
         let now = self.tick();
         // L9-WP09: a KeyPackage of the group's own suite (a PQ group takes only PQ packages).
         let suite = self
@@ -1337,6 +1820,7 @@ impl MemberDaemon {
     pub fn send(&mut self, gid: GroupId, text: &str) -> Result<(), DaemonError> {
         let owner = self.wallet.address();
         self.admit_group_suite(gid)?;
+        self.send_unsent_commit(gid)?;
         let now = self.tick();
         let gi = self
             .groups
@@ -1383,6 +1867,16 @@ impl MemberDaemon {
     /// (not relay metadata). Envelopes are processed in delivery order, so a Commit that
     /// precedes application traffic at the new epoch is applied first.
     pub fn poll_messages(&mut self, gid: GroupId) -> Result<Vec<Msg>, DaemonError> {
+        let new = self.poll_waiting(gid)?;
+        let (mut out, rest): (Vec<Msg>, Vec<Msg>) = std::mem::take(&mut self.read_ahead)
+            .into_iter()
+            .partition(|m| m.group == gid);
+        self.read_ahead = rest;
+        out.extend(new);
+        Ok(out)
+    }
+
+    fn poll_waiting(&mut self, gid: GroupId) -> Result<Vec<Msg>, DaemonError> {
         // Check membership BEFORE draining, so an unknown group id cannot eat other groups' mail.
         if !self.groups.iter().any(|g| g.id == gid) {
             return Err(DaemonError::NoGroup(hex::encode(gid.0)));
@@ -1431,6 +1925,10 @@ impl MemberDaemon {
                             break;
                         }
                         g.epoch = g.handle.epoch();
+                        if !g.handle.has_pending() {
+                            // Merging this Commit discarded our own for the same epoch.
+                            g.unsent_commit = None;
+                        }
                         resend_due |= reconcile_roster(g);
                         let owner_after = g.handle.owner();
                         if owner_after != owner_before {
@@ -1507,8 +2005,16 @@ impl MemberDaemon {
                             received_at_ms,
                         });
                     }
-                    // Welcome/Proposal are not consumed here.
-                    _ => continue,
+                    EnvelopeKind::Proposal => {
+                        match g.handle.leave_request(mls, &e.ciphertext) {
+                            Ok(Some(r)) => note_leave(g, r, wall_ms()),
+                            Ok(None) => {}
+                            Err(err) => eprintln!("member-daemon: skipped a proposal: {err}"),
+                        }
+                        changed = true;
+                    }
+                    // A Welcome is not consumed here.
+                    EnvelopeKind::Welcome => continue,
                 }
             }
             // On failure the failing envelope is consumed (retrying it cannot succeed); the ones
@@ -1544,10 +2050,14 @@ impl MemberDaemon {
                 eprintln!("member-daemon: re-sending names after a join failed: {e}");
             }
         }
-        match failure {
-            Some(err) => Err(err),
-            None => Ok(out),
+        if let Some(err) = failure {
+            return Err(err);
         }
+        // With everything read, take out who asked to leave.
+        if let Err(e) = self.finish_leaves(gid) {
+            eprintln!("member-daemon: removing who left failed, will retry: {e}");
+        }
+        Ok(out)
     }
 
     /// The group roster: `(wallet, role)` for every current member (owner first).
@@ -1810,6 +2320,7 @@ impl MemberDaemon {
     /// trust anchor, so no admin assertion is needed.
     pub fn offboard(&mut self, gid: GroupId, member: WalletAddress) -> Result<(), DaemonError> {
         let owner = self.wallet.address();
+        self.send_unsent_commit(gid)?;
         let now = self.tick();
         let gi = self
             .groups
@@ -2075,14 +2586,21 @@ fn replenish_persistent(
 /// incoming Commit (INVITE-S2 external commit, or any other member-driven change): add any
 /// newly-present wallet, and backfill an MLS signature key we did not previously hold (so a
 /// later Remove can still map the wallet to its leaf). Attribution is from the MLS tree —
-/// never relay metadata (CM2-B-A002). Removals are handled on the offboard path, not here.
-/// Returns whether anyone new joined (L4-WP05: names are then re-sent to them).
+/// never relay metadata (CM2-B-A002). Whoever is no longer in the tree, or asked to leave, is
+/// taken off. Returns whether anyone new joined (L4-WP05: names are then re-sent to them).
 fn reconcile_roster(g: &mut GroupState) -> bool {
     let mut grew = false;
+    let handle = &g.handle;
+    g.leaving.retain(|l| handle.has_leaf(&l.leaf_key));
+    let mut inside = Vec::new();
     for (identity, sig) in g.handle.authenticated_members() {
         let Some(wallet) = WalletAddress::from_identity(&identity) else {
             continue;
         };
+        if g.leaving.iter().any(|l| l.wallet == wallet) {
+            continue;
+        }
+        inside.push(wallet);
         match g.members.iter_mut().find(|m| m.wallet == wallet) {
             Some(existing) => {
                 if existing.sig_pubkey.is_empty() && !sig.is_empty() {
@@ -2095,7 +2613,48 @@ fn reconcile_roster(g: &mut GroupState) -> bool {
             }
         }
     }
+    g.members.retain(|m| inside.contains(&m.wallet));
     grew
+}
+
+/// A member asked to leave: off the roster (and so out of every recipient list) at once. An
+/// owner's request is ignored; an owner transfers the group first.
+fn note_leave(g: &mut GroupState, r: comms_core::mls::LeaveRequest, now_ms: u64) {
+    let Some(wallet) = WalletAddress::from_identity(&r.identity) else {
+        return;
+    };
+    let known = g.leaving.iter().any(|l| l.leaf_key == r.leaf_key);
+    if known || g.handle.owner() == Some(wallet.0) {
+        return;
+    }
+    g.leaving.push(persist::Leaving {
+        wallet,
+        leaf_key: r.leaf_key,
+        since_ms: now_ms,
+    });
+    g.members.retain(|m| m.wallet != wallet);
+}
+
+/// Remember a dropped invitation's id, forgetting the oldest beyond [`DROPPED_CAP`].
+fn remember_dropped(dropped: &mut Vec<[u8; 32]>, id: [u8; 32]) {
+    if !dropped.contains(&id) {
+        dropped.push(id);
+    }
+    if dropped.len() > DROPPED_CAP {
+        dropped.remove(0);
+    }
+}
+
+/// The relay answers a roster question only to members of the group.
+fn not_a_member(error: &str) -> bool {
+    error.ends_with("not a member of this group")
+}
+
+/// The relay refused a Commit because the group is past its epoch, so it never took it. (It
+/// answers a Commit it did take with its number again.)
+fn epoch_taken(error: &str) -> bool {
+    error.contains("already has a different accepted commit")
+        || error.contains("non-contiguous commit epoch")
 }
 
 fn submit_commit(

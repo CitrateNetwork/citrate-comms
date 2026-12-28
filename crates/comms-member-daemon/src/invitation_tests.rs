@@ -536,10 +536,12 @@ fn who_leaves_is_out_of_the_group_for_everybody() {
     assert_eq!(leave(&mut bob, gid), ok());
     assert!(bob.list_groups().is_empty());
     assert!(is_error(&call(&mut bob, json!({"op": "send", "group": hex::encode(gid.0), "text": "x"}))));
-    assert!(
-        keystore(&bob).keys().all(|k| before.contains_key(k)),
-        "nothing of the group is left in the keystore"
-    );
+    let left: Vec<String> = keystore(&bob)
+        .into_keys()
+        .filter(|k| !before.contains_key(k))
+        .map(|k| String::from_utf8_lossy(&k).into_owned())
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "nothing of the group is left in the keystore");
     assert!(bob.inbox.is_empty() && !bob.consumed.contains_key(&gid));
 
     settle(&mut [&mut owner, &mut carol], gid);
@@ -626,6 +628,7 @@ fn a_leave_that_cannot_be_sent_says_no_and_changes_nothing() {
     bring_in(&mut owner, gid, &mut bob);
     owner.send(gid, "unread").expect("send");
     std::thread::sleep(Duration::from_millis(200));
+    list(&mut bob); // fetches it, without reading it
     drop(relay);
     std::thread::sleep(Duration::from_millis(300));
     let no = leave(&mut bob, gid);
@@ -668,4 +671,163 @@ fn malformed_and_oversized_ids_are_refused_with_a_short_answer() {
     assert!(is_error(&call(&mut d, json!({"op": "leaveGroup", "group": good}))), "unknown");
     assert_eq!(drop_it(&mut d, &json!(good)), ok());
     assert_eq!(d.list_groups()[0].0, gid);
+}
+
+/// Bob is in `gid` with the owner, carol and dave, and has just left; nobody has polled yet.
+fn just_left() -> (TestRelay, MemberDaemon, MemberDaemon, MemberDaemon, GroupId, WalletAddress) {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut carol = member(&relay, EthWallet::generate());
+    let mut dave = member(&relay, EthWallet::generate());
+    for d in [&mut bob, &mut carol, &mut dave] {
+        bring_in(&mut owner, gid, d);
+    }
+    settle(&mut [&mut bob, &mut carol, &mut dave], gid);
+    assert_eq!(leave(&mut bob, gid), ok());
+    std::thread::sleep(Duration::from_millis(200));
+    let bob_a = bob.owner();
+    (relay, owner, carol, dave, gid, bob_a)
+}
+
+#[test]
+fn while_the_owner_is_away_another_member_takes_out_who_left() {
+    let (_relay, mut owner, mut carol, mut dave, gid, bob_a) = just_left();
+    let epoch = owner.mls_epoch(gid).unwrap();
+    carol.poll_messages(gid).expect("poll");
+    dave.poll_messages(gid).expect("poll");
+    for d in [&carol, &dave] {
+        assert!(!wallets(d, gid).contains(&bob_a), "off the list at once");
+        assert_eq!(d.mls_epoch(gid).unwrap(), epoch, "but it is not their turn to commit");
+    }
+    // Both their turns come, and both commit: the relay takes one, the other member follows it.
+    carol.leave_turn_ms = 0;
+    dave.leave_turn_ms = 0;
+    carol.finish_leaves(gid).expect("carol commits");
+    assert_eq!(carol.mls_epoch(gid).unwrap(), epoch + 1);
+    dave.finish_leaves(gid).expect("dave is second");
+    assert_eq!(dave.mls_epoch(gid).unwrap(), epoch);
+    settle(&mut [&mut owner, &mut carol, &mut dave], gid);
+    for d in [&owner, &carol, &dave] {
+        assert_eq!(d.mls_epoch(gid).unwrap(), epoch + 1);
+        assert!(!mls_members(d, gid).contains(&bob_a.0.to_vec()));
+        assert_eq!(wallets(d, gid).len(), 3);
+    }
+    dave.send(gid, "all three").expect("send");
+    assert!(await_body(&mut carol, gid, "all three"));
+    assert!(await_body(&mut owner, gid, "all three"));
+}
+
+#[test]
+fn a_removal_whose_answer_was_lost_is_made_good_after_a_restart() {
+    let owner_w = EthWallet::generate();
+    let seed = owner_w.secret_bytes();
+    let relay = TestRelay::spawn(owner_w.address());
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut owner = persistent(&relay, &seed, tmp.path());
+    let gid = owner.create_group("lab").expect("create");
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut carol = member(&relay, EthWallet::generate());
+    bring_in(&mut owner, gid, &mut bob);
+    bring_in(&mut owner, gid, &mut carol);
+    settle(&mut [&mut bob], gid);
+    owner.leave_turn_ms = 0;
+    assert_eq!(leave(&mut bob, gid), ok());
+    std::thread::sleep(Duration::from_millis(200));
+
+    // The owner's Commit reaches the relay, and the owner dies before it reads the answer.
+    owner.receive();
+    let request = owner.inbox.pop().expect("the request to leave");
+    let mls = &owner.mls;
+    let g = owner.groups.iter_mut().find(|g| g.id == gid).unwrap();
+    let r = g.handle.leave_request(mls, &request.ciphertext).unwrap().unwrap();
+    note_leave(g, r, wall_ms());
+    let keys = vec![g.leaving[0].leaf_key.clone()];
+    let commit = g.handle.stage_removal(mls, &keys).unwrap();
+    g.unsent_commit = Some(commit.clone());
+    let (epoch, to) = (g.epoch + 1, g.recipients(owner.wallet.address()));
+    owner.persist_state().unwrap();
+    let me = owner.owner();
+    submit_commit(owner.relay.as_mut(), gid, me, epoch, commit, to, wall_ms()).unwrap();
+    drop(owner);
+
+    let mut owner = persistent(&relay, &seed, tmp.path());
+    owner.send(gid, "after the restart").expect("send");
+    assert_eq!(owner.mls_epoch(gid).unwrap(), epoch);
+    assert!(await_body(&mut carol, gid, "after the restart"));
+    assert_eq!(wallets(&owner, gid).len(), 2);
+}
+
+#[test]
+fn a_full_disk_undoes_an_accept_a_drop_and_a_leave() {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let seed = EthWallet::generate().secret_bytes();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let (dir, aside) = (tmp.path().join("state"), tmp.path().join("aside"));
+    let mut bob = persistent(&relay, &seed, &dir);
+    owner.add_member(gid, bob.owner()).expect("add");
+    let waiting = list_until(&mut bob, 1);
+    let id = &waiting[0]["id"];
+
+    // A file where the state directory was: nothing can be written.
+    let break_disk = || {
+        std::fs::rename(&dir, &aside).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+    };
+    let mend_disk = || {
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&aside, &dir).unwrap();
+    };
+    break_disk();
+    assert!(is_error(&drop_it(&mut bob, id)));
+    assert!(is_error(&accept(&mut bob, id)));
+    assert!(bob.list_groups().is_empty());
+    assert_eq!(list(&mut bob), waiting);
+    mend_disk();
+    assert_eq!(accept(&mut bob, id), ok());
+
+    break_disk();
+    assert!(is_error(&leave(&mut bob, gid)));
+    assert_eq!(bob.list_groups().len(), 1);
+    mend_disk();
+    owner.send(gid, "still in").expect("send");
+    assert!(await_body(&mut bob, gid, "still in"));
+    assert_eq!(leave(&mut bob, gid), ok());
+}
+
+#[test]
+fn who_was_taken_out_can_leave_and_then_sees_a_new_invitation() {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let seed = EthWallet::generate().secret_bytes();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    let bob_a = bob.owner();
+    bring_in(&mut owner, gid, &mut bob);
+    owner.offboard(gid, bob_a).expect("offboard");
+    assert_eq!(leave(&mut bob, gid), ok(), "there is nobody to ask, and it is gone here");
+    assert!(bob.list_groups().is_empty());
+
+    drop(bob);
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    bring_in(&mut owner, gid, &mut bob);
+    owner.offboard(gid, bob_a).expect("offboard again");
+    drop(bob);
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    owner.add_member(gid, bob_a).expect("invited while the old group is still here");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(list(&mut bob).is_empty(), "in the group already, as far as bob knows");
+    let _ = bob.poll_messages(gid);
+    assert_eq!(leave(&mut bob, gid), ok());
+    let inv = list_until(&mut bob, 1);
+    assert_eq!(accept(&mut bob, &inv[0]["id"]), ok());
+    owner.send(gid, "welcome back").expect("send");
+    assert!(await_body(&mut bob, gid, "welcome back"));
 }

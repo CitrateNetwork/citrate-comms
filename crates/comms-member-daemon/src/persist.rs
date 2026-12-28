@@ -118,6 +118,26 @@ pub struct PersistedGroup {
     pub name: String,
     pub epoch: u64,
     pub members: Vec<PersistedMember>,
+    /// The id of the invitation this group was joined by. This and the two fields below are
+    /// additive (serde default): older files load without them, older readers ignore them.
+    #[serde(default)]
+    pub invitation: Option<[u8; 32]>,
+    /// Members who asked to leave and are not removed from the MLS group yet.
+    #[serde(default)]
+    pub leaving: Vec<Leaving>,
+    /// The Commit that removes them, not yet confirmed by the relay.
+    #[serde(default)]
+    pub unsent_commit: Option<Vec<u8>>,
+}
+
+/// A member who asked to leave a group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaving {
+    pub wallet: WalletAddress,
+    /// The leaf the request is about, by its HPKE public key.
+    pub leaf_key: Vec<u8>,
+    /// When this member read the request (ms since the Unix epoch).
+    pub since_ms: u64,
 }
 
 /// One group's consumed window as persisted: `(group, [(group_seq, BLAKE3(ciphertext))])`.
@@ -145,6 +165,9 @@ pub struct StateFile {
     /// so only an exact resent copy is dropped. `#[serde(default)]` for older state files.
     #[serde(default)]
     pub consumed: Vec<PersistedWindow>,
+    /// Ids of dropped invitations, so none is listed again. `#[serde(default)]` for older files.
+    #[serde(default)]
+    pub dropped: Vec<[u8; 32]>,
 }
 
 impl StateFile {
@@ -162,6 +185,7 @@ impl StateFile {
             groups,
             inbox: Vec::new(),
             consumed: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 }
@@ -403,6 +427,9 @@ mod tests {
                     name_stamp: None,
                     nick_stamp: None,
                 }],
+                invitation: None,
+                leaving: Vec::new(),
+                unsent_commit: None,
             }],
         )
     }
@@ -476,10 +503,23 @@ mod tests {
             group_seq: Some(9),
         }];
         state.consumed = vec![(GroupId([3u8; 32]), vec![(9, [7u8; 32])])];
+        state.dropped = vec![[8u8; 32]];
+        state.groups[0].invitation = Some([9u8; 32]);
+        state.groups[0].leaving = vec![Leaving {
+            wallet: WalletAddress([1u8; 20]),
+            leaf_key: vec![2, 3],
+            since_ms: 4,
+        }];
+        state.groups[0].unsent_commit = Some(vec![5, 6]);
         write_state(&dir, &key, &state).unwrap();
         let back = load_state(&dir, &key, &id).unwrap().expect("loads");
         assert_eq!(back.inbox, state.inbox);
         assert_eq!(back.consumed, state.consumed);
+        assert_eq!(back.dropped, state.dropped);
+        let (got, want) = (&back.groups[0], &state.groups[0]);
+        assert_eq!(got.invitation, want.invitation);
+        assert_eq!(got.leaving, want.leaving);
+        assert_eq!(got.unsent_commit, want.unsent_commit);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -548,6 +588,10 @@ mod tests {
         let m = &back.groups[0].members[0];
         assert_eq!(m.role, Role::Admin);
         assert_eq!((&m.name, &m.nick, &m.nick_by), (&None, &None, &None));
+        // Nor does it know invitations or leaving members.
+        assert!(back.dropped.is_empty());
+        let g = &back.groups[0];
+        assert!(g.invitation.is_none() && g.leaving.is_empty() && g.unsent_commit.is_none());
         // Written back, it is a v2 file with the names it now carries.
         let mut st = back;
         st.groups[0].members[0].name = Some("Ana".into());

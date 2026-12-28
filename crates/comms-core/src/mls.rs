@@ -25,9 +25,11 @@
 //! provider is the roadmap fix (`PLANSET/07`). `reach=local` — this matters only to
 //! an attacker who can already read this process's memory.
 
+use openmls::prelude::hash_ref::ProposalRef;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_traits::storage::StorageProvider as _;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::mls_suite::{self, Suite};
@@ -367,6 +369,19 @@ impl MlsMember {
         welcome_bytes: &[u8],
         ratchet_tree_bytes: &[u8],
     ) -> Result<GroupHandle, MlsError> {
+        self.join_if(welcome_bytes, ratchet_tree_bytes, |_| true)
+    }
+
+    /// [`Self::join`], only if `accept` agrees to where the Welcome comes from. It is asked
+    /// after OpenMLS verified the Welcome and before any group state is stored; a no is
+    /// [`MlsError::Binding`] and joins nothing. The key package the Welcome was made for is
+    /// used up either way.
+    pub fn join_if(
+        &self,
+        welcome_bytes: &[u8],
+        ratchet_tree_bytes: &[u8],
+        accept: impl FnOnce(&WelcomeOrigin) -> bool,
+    ) -> Result<GroupHandle, MlsError> {
         let msg = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
             .map_err(|e| MlsError::Codec(format!("welcome deser: {e:?}")))?;
         let welcome = match msg.extract() {
@@ -384,6 +399,18 @@ impl MlsMember {
             Some(ratchet_tree),
         )
         .map_err(|e| MlsError::Group(format!("staged welcome: {e:?}")))?;
+        let sender = staged
+            .welcome_sender()
+            .map_err(|e| MlsError::Group(format!("welcome sender: {e:?}")))?;
+        let origin = WelcomeOrigin {
+            sender_identity: basic_credential_identity(sender.credential())?,
+            group_id: staged.group_context().group_id().as_slice().to_vec(),
+        };
+        if !accept(&origin) {
+            return Err(MlsError::Binding(
+                "the Welcome is from another sender or for another group than named".into(),
+            ));
+        }
         let group = staged
             .into_group(&self.provider)
             .map_err(|e| MlsError::Group(format!("into_group: {e:?}")))?;
@@ -404,6 +431,23 @@ pub fn join_message_ciphersuite(message: &[u8]) -> Result<u16, MlsError> {
             "expected Welcome or GroupInfo, got {other:?}"
         ))),
     }
+}
+
+/// Where a verified Welcome comes from, by its own signed content (never relay metadata).
+pub struct WelcomeOrigin {
+    /// The credential identity of the member that signed the Welcome's GroupInfo.
+    pub sender_identity: Vec<u8>,
+    /// The MLS group id.
+    pub group_id: Vec<u8>,
+}
+
+/// A member's request to be taken out of the group (see [`GroupHandle::leave_request`]).
+pub struct LeaveRequest {
+    /// The authenticated credential identity of the member that wants to leave.
+    pub identity: Vec<u8>,
+    /// The leaf the request is about, by its HPKE public key. A member who left and joined
+    /// again has another one, so an old request never takes out the new membership.
+    pub leaf_key: Vec<u8>,
 }
 
 /// A decrypted application message plus the authenticated MLS sender identity.
@@ -634,6 +678,120 @@ impl GroupHandle {
             commit,
             ratchet_tree,
         })
+    }
+
+    /// Ask to be taken out of the group: a Remove proposal for this member's own leaf, to be
+    /// sent to the others. MLS lets nobody commit their own removal, so another member does
+    /// (see [`Self::leave_request`]). Nothing stays pending here.
+    pub fn request_leave(&mut self, member: &MlsMember) -> Result<Vec<u8>, MlsError> {
+        let out = self
+            .group
+            .leave_group(&member.provider, &member.signer)
+            .map_err(|e| MlsError::Group(format!("leave_group: {e:?}")))?;
+        // One by one: `clear_pending_proposals` leaves their bodies in the keystore.
+        let own: Vec<(ProposalRef, QueuedProposal)> = member
+            .provider
+            .storage()
+            .queued_proposals(self.group.group_id())
+            .map_err(|e| MlsError::Group(format!("read proposals: {e:?}")))?;
+        for (p, _) in own {
+            self.group
+                .remove_pending_proposal(member.provider.storage(), &p)
+                .map_err(|e| MlsError::Group(format!("clear proposal: {e:?}")))?;
+        }
+        out.tls_serialize_detached()
+            .map_err(|e| MlsError::Codec(format!("leave serialize: {e:?}")))
+    }
+
+    /// Read an incoming Proposal. `Some` if it is a member's request for its own removal; any
+    /// other proposal is `None`. The proposal is not kept as pending: the removal is committed
+    /// by value ([`Self::stage_removal`]), so members that skip proposals can follow it too.
+    pub fn leave_request(
+        &mut self,
+        member: &MlsMember,
+        proposal: &[u8],
+    ) -> Result<Option<LeaveRequest>, MlsError> {
+        let processed = self.process(member, proposal)?;
+        let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content() else {
+            return Ok(None);
+        };
+        let (Proposal::Remove(remove), Sender::Member(from)) = (queued.proposal(), queued.sender())
+        else {
+            return Ok(None);
+        };
+        if remove.removed() != *from {
+            return Ok(None);
+        }
+        let Some(leaf) = self.group.members().find(|m| m.index == *from) else {
+            return Ok(None);
+        };
+        Ok(Some(LeaveRequest {
+            identity: basic_credential_identity(&leaf.credential)?,
+            leaf_key: leaf.encryption_key,
+        }))
+    }
+
+    /// Whether the leaf with this HPKE public key is in the group.
+    pub fn has_leaf(&self, leaf_key: &[u8]) -> bool {
+        self.group.members().any(|m| m.encryption_key == leaf_key)
+    }
+
+    /// Make the Commit that removes these leaves and keep it pending: this member's view moves
+    /// on only with [`Self::merge_pending`], once the relay took the Commit. Merging another
+    /// member's Commit discards it.
+    pub fn stage_removal(
+        &mut self,
+        member: &MlsMember,
+        leaf_keys: &[Vec<u8>],
+    ) -> Result<Vec<u8>, MlsError> {
+        let leaves: Vec<LeafNodeIndex> = self
+            .group
+            .members()
+            .filter(|m| leaf_keys.contains(&m.encryption_key))
+            .map(|m| m.index)
+            .collect();
+        let (commit, _welcome, _group_info) = self
+            .group
+            .remove_members(&member.provider, &member.signer, &leaves)
+            .map_err(|e| MlsError::Group(format!("remove_members: {e:?}")))?;
+        commit
+            .tls_serialize_detached()
+            .map_err(|e| MlsError::Codec(format!("remove commit serialize: {e:?}")))
+    }
+
+    /// Whether a Commit made here still waits for [`Self::merge_pending`].
+    pub fn has_pending(&self) -> bool {
+        self.group.pending_commit().is_some()
+    }
+
+    /// Apply the pending Commit of [`Self::stage_removal`].
+    pub fn merge_pending(&mut self, member: &MlsMember) -> Result<(), MlsError> {
+        self.group
+            .merge_pending_commit(&member.provider)
+            .map_err(|e| MlsError::Group(format!("merge commit: {e:?}")))
+    }
+
+    /// Give up the pending Commit of [`Self::stage_removal`].
+    pub fn discard_pending(&mut self, member: &MlsMember) -> Result<(), MlsError> {
+        self.group
+            .clear_pending_commit(member.provider.storage())
+            .map_err(|e| MlsError::Group(format!("clear commit: {e:?}")))
+    }
+
+    /// Delete everything `member`'s keystore holds of this group.
+    pub fn delete(&mut self, member: &MlsMember) -> Result<(), MlsError> {
+        let storage = member.provider.storage();
+        // `MlsGroup::delete` leaves the leaf's HPKE keys of the current epoch behind.
+        storage
+            .delete_encryption_epoch_key_pairs(
+                self.group.group_id(),
+                &self.group.epoch(),
+                self.group.own_leaf_index().u32(),
+            )
+            .map_err(|e| MlsError::Group(format!("delete epoch keys: {e:?}")))?;
+        self.group
+            .delete(storage)
+            .map_err(|e| MlsError::Group(format!("delete group: {e:?}")))
     }
 
     /// Apply an incoming Commit (a membership/epoch change from another member).

@@ -102,6 +102,22 @@ pub trait Relay: Send {
         now: u64,
     ) -> Result<(), String>;
     fn fetch(&mut self, wallet: &WalletAddress) -> Vec<Envelope>;
+    /// [`fetch`](Self::fetch), only what `take` agrees to. The rest is left at a relay that tracks
+    /// deliveries (never acknowledged, so [`redeliver`](Self::redeliver) or the next session
+    /// brings it again); a relay that does not has handed it over already, and it is lost.
+    fn fetch_if(
+        &mut self,
+        wallet: &WalletAddress,
+        take: &mut dyn FnMut(&Envelope) -> bool,
+    ) -> Vec<Envelope> {
+        let mut all = self.fetch(wallet);
+        all.retain(|e| take(e));
+        all
+    }
+    /// Ask the relay to send again, in order, what it still keeps for this member.
+    fn redeliver(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// INVITE-S2 (owner) — publish a single-use, group-bound invite: the relay stores
     /// `token_hash -> group_info` (public group state) so a token-holder can self-admit by
     /// external commit while the owner is offline.
@@ -784,7 +800,18 @@ impl Relay for WsRelay {
             RedeemInviteResult::Err(reason) => Err(reason.as_str().to_string()),
         }
     }
-    fn fetch(&mut self, _wallet: &WalletAddress) -> Vec<Envelope> {
+    fn fetch(&mut self, wallet: &WalletAddress) -> Vec<Envelope> {
+        self.fetch_if(wallet, &mut |_| true)
+    }
+    fn redeliver(&mut self) -> Result<(), String> {
+        self.call(|c| async move { c.redeliver().await })
+            .map(|_| ())
+    }
+    fn fetch_if(
+        &mut self,
+        _wallet: &WalletAddress,
+        take: &mut dyn FnMut(&Envelope) -> bool,
+    ) -> Vec<Envelope> {
         // Drain what the relay has PUSHED to this session (the WS client only receives its own
         // envelopes). Bounded per-item timeout so an empty mailbox returns promptly. A down link
         // has nothing to drain; the relay sends unacknowledged mail again at the next sign-in.
@@ -793,10 +820,13 @@ impl Relay for WsRelay {
         };
         self.rt.block_on(async move {
             let mut out = Vec::new();
-            while let Ok(Some(env)) =
-                tokio::time::timeout(Duration::from_millis(20), c.next_delivered()).await
+            while let Ok(Some((arrival, env))) =
+                tokio::time::timeout(Duration::from_millis(20), c.next_unclaimed()).await
             {
-                out.push(env);
+                if take(&env) {
+                    c.claim(arrival).await;
+                    out.push(env);
+                }
             }
             out
         })

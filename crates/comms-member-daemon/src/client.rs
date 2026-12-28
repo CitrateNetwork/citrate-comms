@@ -8,9 +8,13 @@
 //! How a headless member gets into a group (either path; both are the supported Commons flows):
 //! - **Add by address.** The owner pastes the bot's address (`comms-send whoami`) into
 //!   *Groups → Members → Add by address*. The Welcome lands in the bot's mailbox and
-//!   `comms-send join-pending` joins it — no group id needs to be passed around.
+//!   `comms-send join-pending` joins it — no group id needs to be passed around. To choose
+//!   instead, `comms-send invitations` lists what waits and joins nothing; `accept --id` joins by
+//!   exactly one of them and `drop --id` throws one away.
 //! - **Invite link.** The owner mints a link (*Invite by @handle* / *Copy link*,
 //!   `citrate://invite?g=…&t=…`) and the operator runs `comms-send redeem --link '<link>'`.
+//!
+//! `comms-send leave --group` takes the member out of a group again.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -165,6 +169,10 @@ pub enum Command {
     Status,
     JoinPending,
     Join { group: String },
+    Invitations,
+    Accept { id: String },
+    Drop { id: String },
+    Leave { group: String },
     Redeem { link: String },
     Send { group: GroupSel, text: String },
 }
@@ -182,6 +190,10 @@ commands:
   status                         address, relay link, joined groups, member yes/no
   join-pending                   join every group this member was added to by address
   join --group <hex>             join one group this member was added to
+  invitations                    the invitations that wait; joins nothing
+  accept --id <hex>              join by exactly this invitation
+  drop --id <hex>                throw this invitation away for good
+  leave --group <hex>            leave a group (an owner transfers it first)
   redeem --link <invite-link>    self-admit with a citrate://invite?g=..&t=.. link
   send [--group <hex>|auto] (--text <msg> | --stdin)
 env: CITRATE_MEMBER_SOCKET, CITRATE_MEMBER_BEARER_FILE (same as the daemon)";
@@ -228,6 +240,16 @@ pub fn parse_args(
         "join-pending" => Command::JoinPending,
         "join" => Command::Join {
             group: flag("--group").ok_or("join needs --group <hex>")?,
+        },
+        "invitations" => Command::Invitations,
+        "accept" => Command::Accept {
+            id: flag("--id").ok_or("accept needs --id <hex>")?,
+        },
+        "drop" => Command::Drop {
+            id: flag("--id").ok_or("drop needs --id <hex>")?,
+        },
+        "leave" => Command::Leave {
+            group: flag("--group").ok_or("leave needs --group <hex>")?,
         },
         "redeem" => Command::Redeem {
             link: flag("--link").ok_or("redeem needs --link <invite-link>")?,
@@ -363,6 +385,27 @@ fn run_inner(c: &mut IpcClient, cmd: Command) -> Result<Outcome, Outcome> {
         Command::Join { group } => ok_or_fail(
             c.call(&json!({"op": "joinGroup", "group": group})),
             json!({"ok": true, "joined": [group]}),
+        ),
+        Command::Invitations => match c.call(&json!({"op": "listInvitations"})) {
+            Ok(Response::Invitations { invitations }) => Outcome {
+                code: EXIT_OK,
+                json: json!({"ok": true, "invitations": invitations}),
+            },
+            Ok(Response::Error { message }) => fail(EXIT_ERROR, message),
+            Ok(other) => fail(EXIT_ERROR, format!("unexpected: {other:?}")),
+            Err(e) => client_fail(e),
+        },
+        Command::Accept { id } => ok_or_fail(
+            c.call(&json!({"op": "acceptInvitation", "id": id})),
+            json!({"ok": true, "accepted": id}),
+        ),
+        Command::Drop { id } => ok_or_fail(
+            c.call(&json!({"op": "dropInvitation", "id": id})),
+            json!({"ok": true, "dropped": id}),
+        ),
+        Command::Leave { group } => ok_or_fail(
+            c.call(&json!({"op": "leaveGroup", "group": group})),
+            json!({"ok": true, "left": group}),
         ),
         Command::Redeem { link } => {
             let inv = parse_invite_link(&link).map_err(|m| fail(EXIT_USAGE, m))?;
