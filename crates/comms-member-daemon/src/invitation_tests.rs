@@ -831,3 +831,534 @@ fn who_was_taken_out_can_leave_and_then_sees_a_new_invitation() {
     owner.send(gid, "welcome back").expect("send");
     assert!(await_body(&mut bob, gid, "welcome back"));
 }
+
+/// The owner, bob and carol in one group, everybody up to date.
+fn trio() -> (TestRelay, MemberDaemon, MemberDaemon, MemberDaemon, GroupId) {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut carol = member(&relay, EthWallet::generate());
+    bring_in(&mut owner, gid, &mut bob);
+    bring_in(&mut owner, gid, &mut carol);
+    settle(&mut [&mut bob, &mut carol], gid);
+    (relay, owner, bob, carol, gid)
+}
+
+fn nap(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+fn in_tree(d: &MemberDaemon, gid: GroupId, a: WalletAddress) -> bool {
+    mls_members(d, gid).contains(&a.0.to_vec())
+}
+
+/// Read a waiting leave request without committing the removal yet.
+fn note_only(d: &mut MemberDaemon, gid: GroupId) {
+    d.receive();
+    let i = d
+        .inbox
+        .iter()
+        .position(|e| e.kind == EnvelopeKind::Proposal && e.group_id == gid)
+        .expect("request");
+    let request = d.inbox.remove(i);
+    let mls = &d.mls;
+    let g = d.groups.iter_mut().find(|g| g.id == gid).unwrap();
+    let r = g
+        .handle
+        .leave_request(mls, &request.ciphertext)
+        .unwrap()
+        .unwrap();
+    note_leave(g, r, wall_ms());
+}
+
+#[test]
+fn who_left_is_taken_out_though_the_owner_adds_somebody_before_reading_the_request() {
+    let (relay, mut owner, mut bob, _carol, gid) = trio();
+    let bob_a = bob.owner();
+    let mut dave = member(&relay, EthWallet::generate());
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    owner.add_member(gid, dave.owner()).expect("add");
+    let inv = list_until(&mut dave, 1);
+    assert_eq!(accept(&mut dave, &inv[0]["id"]), ok());
+    settle(&mut [&mut owner, &mut dave], gid);
+    assert!(
+        !wallets(&owner, gid).contains(&bob_a),
+        "off the owner's list"
+    );
+    assert!(!in_tree(&owner, gid, bob_a), "and out of the tree");
+}
+
+#[test]
+fn of_two_who_leave_at_the_same_moment_both_are_taken_out() {
+    let (_relay, mut owner, mut bob, mut carol, gid) = trio();
+    let (bob_a, carol_a) = (bob.owner(), carol.owner());
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    note_only(&mut owner, gid); // the owner read bob's request ...
+    assert_eq!(leave(&mut carol, gid), ok()); // ... carol asks now ...
+    nap(200);
+    owner.finish_leaves(gid).expect("commit"); // ... and the owner commits bob's removal
+    settle(&mut [&mut owner], gid);
+    assert!(!in_tree(&owner, gid, bob_a));
+    assert!(!in_tree(&owner, gid, carol_a), "carol too");
+}
+
+fn owner_behind(op: &str) {
+    let (relay, mut owner, mut bob, mut carol, gid) = trio();
+    let mut dave = member(&relay, EthWallet::generate());
+    bring_in(&mut owner, gid, &mut dave);
+    settle(&mut [&mut bob, &mut carol, &mut dave], gid);
+    let bob_a = bob.owner();
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    carol.leave_turn_ms = 0;
+    carol.poll_messages(gid).expect("poll");
+    assert!(!in_tree(&carol, gid, bob_a), "carol took bob out");
+    nap(200);
+    // The owner comes back and acts before it polls.
+    let eve = member(&relay, EthWallet::generate());
+    let _ = match op {
+        "add" => owner.add_member(gid, eve.owner()).map(|_| ()),
+        "offboard" => owner.offboard(gid, dave.owner()),
+        _ => owner.transfer_ownership(gid, carol.owner()),
+    };
+    settle(&mut [&mut owner, &mut carol], gid);
+    let _ = owner.send(gid, "from owner");
+    assert!(
+        await_body(&mut carol, gid, "from owner"),
+        "carol reads the owner"
+    );
+    carol.send(gid, "from carol").expect("send");
+    assert!(
+        await_body(&mut owner, gid, "from carol"),
+        "the owner reads carol"
+    );
+}
+
+#[test]
+fn an_owner_who_is_behind_can_add() {
+    owner_behind("add");
+}
+
+#[test]
+fn an_owner_who_is_behind_can_offboard() {
+    owner_behind("offboard");
+}
+
+#[test]
+fn an_owner_who_is_behind_can_transfer() {
+    owner_behind("transfer");
+}
+
+#[test]
+fn after_a_crash_the_removal_is_confirmed_before_newer_mail_is_read() {
+    let owner_w = EthWallet::generate();
+    let seed = owner_w.secret_bytes();
+    let relay = TestRelay::spawn(owner_w.address());
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut owner = persistent(&relay, &seed, tmp.path());
+    let gid = owner.create_group("lab").expect("create");
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut carol = member(&relay, EthWallet::generate());
+    let mut dave = member(&relay, EthWallet::generate());
+    for d in [&mut bob, &mut carol, &mut dave] {
+        bring_in(&mut owner, gid, d);
+    }
+    settle(&mut [&mut bob, &mut carol, &mut dave], gid);
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    note_only(&mut owner, gid);
+    let me = owner.owner();
+    let mls = &owner.mls;
+    let g = owner.groups.iter_mut().find(|g| g.id == gid).unwrap();
+    let keys = vec![g.leaving[0].leaf_key.clone()];
+    let commit = g.handle.stage_removal(mls, &keys).unwrap();
+    g.unsent_commit = Some(commit.clone());
+    let (epoch, to) = (g.epoch + 1, g.recipients(me));
+    owner.persist_state().unwrap();
+    submit_commit(owner.relay.as_mut(), gid, me, epoch, commit, to, wall_ms()).unwrap();
+    drop(owner);
+    // The group goes on in the new epoch: a message, dave leaves, carol takes dave out.
+    settle(&mut [&mut carol, &mut dave], gid);
+    assert_eq!(carol.mls_epoch(gid).unwrap(), epoch);
+    carol.send(gid, "while you were gone").expect("send");
+    assert_eq!(leave(&mut dave, gid), ok());
+    nap(200);
+    carol.leave_turn_ms = 0;
+    carol.poll_messages(gid).expect("poll");
+    assert_eq!(carol.mls_epoch(gid).unwrap(), epoch + 1);
+
+    let mut owner = persistent(&relay, &seed, tmp.path());
+    nap(200);
+    assert!(
+        await_body(&mut owner, gid, "while you were gone"),
+        "what came meanwhile is read"
+    );
+    settle(&mut [&mut owner], gid);
+    assert_eq!(
+        owner.mls_epoch(gid).unwrap(),
+        epoch + 1,
+        "the owner follows the group"
+    );
+    carol.send(gid, "still with us?").expect("send");
+    assert!(await_body(&mut owner, gid, "still with us?"));
+}
+
+#[test]
+fn while_a_removal_cannot_be_confirmed_newer_mail_waits() {
+    // As above, but the owner polls while it cannot learn what became of its Commit.
+    let (_relay, mut owner, mut bob, mut carol, gid) = trio();
+    let me = owner.owner();
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    note_only(&mut owner, gid);
+    let mls = &owner.mls;
+    let g = owner.groups.iter_mut().find(|g| g.id == gid).unwrap();
+    let keys = vec![g.leaving[0].leaf_key.clone()];
+    let commit = g.handle.stage_removal(mls, &keys).unwrap();
+    g.unsent_commit = Some(commit.clone());
+    let (epoch, to) = (g.epoch + 1, g.recipients(me));
+    submit_commit(owner.relay.as_mut(), gid, me, epoch, commit, to, wall_ms()).unwrap();
+    settle(&mut [&mut carol], gid);
+    carol.send(gid, "in the new epoch").unwrap();
+    nap(200);
+    owner.receive(); // it is in the inbox, and then the link goes
+    owner.relay.mark_down("test");
+    for _ in 0..3 {
+        let _ = owner.poll_messages(gid);
+    }
+    for _ in 0..100 {
+        if owner.relay_connected() {
+            break;
+        }
+        nap(50);
+    }
+    owner.ensure_relay();
+    assert!(await_body(&mut owner, gid, "in the new epoch"));
+}
+
+#[test]
+fn a_message_from_just_before_the_removal_is_read() {
+    let (_relay, mut owner, mut bob, mut carol, gid) = trio();
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    note_only(&mut owner, gid);
+    carol.send(gid, "one moment earlier").unwrap();
+    nap(200);
+    owner.finish_leaves(gid).unwrap();
+    assert!(await_body(&mut owner, gid, "one moment earlier"));
+}
+
+#[test]
+fn join_group_gets_past_an_invitation_that_cannot_work() {
+    let anchor = EthWallet::generate();
+    let relay = TestRelay::spawn(anchor.address());
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut inv = RawInviter::new(&relay);
+    let me = inv.w.address();
+    let mls = MlsMember::new(&me.0).expect("mls");
+    let mut g = mls.create_group_owned_with(me.0, Suite::Pq).expect("group");
+    let gid = GroupId(*blake3::hash(&g.group_id()).as_bytes());
+    inv.register(gid);
+    inv.invite(gid, bob.owner(), b"junk".to_vec(), Vec::new());
+    let kp = inv
+        .relay
+        .take_key_package_for(&bob.owner(), Some(g.ciphersuite()))
+        .unwrap()
+        .unwrap();
+    let out = g.add(&mls, &kp.key_package).expect("add");
+    inv.invite(gid, bob.owner(), out.welcome, out.ratchet_tree);
+    nap(300);
+    let mut last = None;
+    for _ in 0..4 {
+        match bob.join_group(gid, "x") {
+            Ok(()) => return,
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!("did not join by the second: {last:?}");
+}
+
+#[test]
+fn what_a_refused_leave_read_survives_a_restart() {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let seed = EthWallet::generate().secret_bytes();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    bring_in(&mut owner, gid, &mut bob);
+    owner
+        .transfer_ownership(gid, bob.owner())
+        .expect("bob owns it");
+    owner.send(gid, "unread").expect("send");
+    nap(300);
+    assert!(is_error(&leave(&mut bob, gid)), "an owner cannot leave");
+    drop(bob);
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    assert!(
+        await_body(&mut bob, gid, "unread"),
+        "a refused leave keeps the message"
+    );
+}
+
+#[test]
+fn a_group_is_not_handed_to_somebody_who_left() {
+    let (_relay, mut owner, mut bob, mut carol, gid) = trio();
+    let bob_a = bob.owner();
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    let r = owner.transfer_ownership(gid, bob_a);
+    carol.leave_turn_ms = 0;
+    settle(&mut [&mut owner, &mut carol], gid);
+    let o = carol.group_owner(gid).unwrap();
+    assert!(
+        wallets(&carol, gid).contains(&o),
+        "transfer said {r:?}; the owner is a member"
+    );
+}
+
+#[test]
+fn who_is_made_owner_while_asking_to_leave_stays() {
+    let (_relay, mut owner, mut bob, mut carol, gid) = trio();
+    let (bob_a, me) = (bob.owner(), owner.owner());
+    let mls = &bob.mls;
+    let g = bob.groups.iter_mut().find(|g| g.id == gid).unwrap();
+    let req = g.handle.request_leave(mls).unwrap();
+    let (epoch, to) = (g.epoch, g.recipients(bob_a));
+    bob.relay
+        .submit_as(
+            bob_a,
+            Envelope {
+                group_id: gid,
+                epoch: EpochId(epoch),
+                kind: EnvelopeKind::Proposal,
+                sender: bob_a,
+                recipients: to,
+                ciphertext: req,
+                group_seq: None,
+            },
+            wall_ms(),
+        )
+        .unwrap();
+    // The owner's hand-over got to the relay right after it, unread.
+    let mls = &owner.mls;
+    let g = owner.groups.iter_mut().find(|g| g.id == gid).unwrap();
+    let c = g.handle.transfer_owner(mls, bob_a.0).unwrap();
+    let to = g.recipients(me);
+    submit_commit(owner.relay.as_mut(), gid, me, epoch + 1, c, to, wall_ms()).unwrap();
+    nap(200);
+    assert!(
+        is_error(&leave(&mut bob, gid)),
+        "bob is told he cannot leave as the owner"
+    );
+    carol.leave_turn_ms = 0;
+    settle(&mut [&mut carol, &mut bob], gid);
+    assert!(in_tree(&carol, gid, bob_a), "so bob stays");
+    assert!(wallets(&carol, gid).contains(&bob_a));
+    bob.send(gid, "mine now").unwrap();
+    assert!(await_body(&mut carol, gid, "mine now"));
+}
+
+#[test]
+fn a_newer_invitation_from_the_same_sender_replaces_the_older() {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let seed = EthWallet::generate().secret_bytes();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let bob = persistent(&relay, &seed, tmp.path());
+    owner.add_member(gid, bob.owner()).expect("first");
+    owner.offboard(gid, bob.owner()).expect("taken back");
+    drop(bob);
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    owner.add_member(gid, bob.owner()).expect("second");
+    nap(300);
+    let inv = list(&mut bob);
+    assert_eq!(accept(&mut bob, &inv[0]["id"]), ok());
+    owner.send(gid, "hello").expect("send");
+    assert!(await_body(&mut bob, gid, "hello"), "joined by the newer one");
+}
+
+#[test]
+fn messages_read_ahead_keep_their_order() {
+    let (_relay, mut owner, _bob, mut carol, gid) = trio();
+    for i in 0..3 {
+        carol.send(gid, &format!("a{i}")).unwrap();
+    }
+    nap(200);
+    owner.read_ahead(gid).unwrap();
+    for i in 3..6 {
+        carol.send(gid, &format!("a{i}")).unwrap();
+    }
+    nap(200);
+    let got: Vec<String> = owner
+        .poll_messages(gid)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(got, ["a0", "a1", "a2", "a3", "a4", "a5"]);
+    assert!(owner.poll_messages(gid).unwrap().is_empty());
+}
+
+/// The owner's own change reaches the relay when carol's removal Commit was already taken, but
+/// had not reached the owner yet.
+fn owner_comes_second(op: &str) {
+    let (relay, mut owner, mut bob, mut carol, gid) = trio();
+    let mut dave = member(&relay, EthWallet::generate());
+    bring_in(&mut owner, gid, &mut dave);
+    settle(&mut [&mut bob, &mut carol, &mut dave], gid);
+    assert_eq!(leave(&mut bob, gid), ok());
+    nap(200);
+    carol.leave_turn_ms = 0;
+    carol.poll_messages(gid).expect("poll");
+    nap(200);
+    owner.receive();
+    let on_the_way = std::mem::take(&mut owner.inbox);
+
+    let mut eve = member(&relay, EthWallet::generate());
+    eve.enable_pq_mls().expect("a second key package");
+    let go = |owner: &mut MemberDaemon| match op {
+        "add" => owner.add_member(gid, eve.owner()).map(|_| ()),
+        "offboard" => owner.offboard(gid, dave.owner()),
+        _ => owner.transfer_ownership(gid, carol.owner()),
+    };
+    let (epoch, listed) = (owner.mls_epoch(gid).unwrap(), wallets(&owner, gid));
+    go(&mut owner).expect_err("the relay took carol's");
+    assert_eq!(owner.mls_epoch(gid).unwrap(), epoch, "a no changes nothing");
+    assert_eq!(wallets(&owner, gid), listed);
+    assert_eq!(owner.group_owner(gid), Some(owner.owner()));
+
+    owner.inbox = on_the_way;
+    settle(&mut [&mut owner], gid);
+    go(&mut owner).expect("and now it works");
+    settle(&mut [&mut owner, &mut carol], gid);
+    assert_eq!(owner.mls_epoch(gid).unwrap(), carol.mls_epoch(gid).unwrap());
+    owner.send(gid, "from owner").expect("send");
+    assert!(await_body(&mut carol, gid, "from owner"));
+}
+
+#[test]
+fn an_owner_whose_add_comes_second_can_add_again() {
+    owner_comes_second("add");
+}
+
+#[test]
+fn an_owner_whose_offboard_comes_second_can_offboard_again() {
+    owner_comes_second("offboard");
+}
+
+#[test]
+fn an_owner_whose_transfer_comes_second_can_transfer_again() {
+    owner_comes_second("transfer");
+}
+
+#[test]
+fn an_add_returns_while_the_group_is_busy() {
+    let (relay, mut owner, _bob, mut carol, gid) = trio();
+    let dave = member(&relay, EthWallet::generate());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let (me, to) = (carol.owner(), vec![owner.owner()]);
+    let busy = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) && start.elapsed().as_secs() < 20 {
+            let _ = carol.relay.submit_as(
+                me,
+                Envelope {
+                    group_id: gid,
+                    epoch: EpochId(0),
+                    kind: EnvelopeKind::Application,
+                    sender: me,
+                    recipients: to.clone(),
+                    ciphertext: b"unreadable".to_vec(),
+                    group_seq: None,
+                },
+                wall_ms(),
+            );
+        }
+    });
+    nap(300);
+    let start = std::time::Instant::now();
+    let _ = owner.poll_messages(gid);
+    owner.add_member(gid, dave.owner()).expect("add");
+    let took = start.elapsed();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    busy.join().unwrap();
+    assert!(took.as_secs() < 10, "{took:?}");
+}
+
+#[test]
+fn a_message_before_an_unreadable_one_is_read_and_so_is_the_one_after() {
+    let (_relay, mut owner, _bob, mut carol, gid) = trio();
+    carol.send(gid, "before").unwrap();
+    let me = carol.owner();
+    let junk = Envelope {
+        group_id: gid,
+        epoch: EpochId(carol.mls_epoch(gid).unwrap()),
+        kind: EnvelopeKind::Application,
+        sender: me,
+        recipients: vec![owner.owner()],
+        ciphertext: b"unreadable".to_vec(),
+        group_seq: None,
+    };
+    carol.relay.submit_as(me, junk, wall_ms()).unwrap();
+    carol.send(gid, "after").unwrap();
+    nap(200);
+    assert!(owner.poll_messages(gid).is_err(), "a poll still reports it");
+    let got: Vec<String> = owner
+        .poll_messages(gid)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(got, ["before", "after"]);
+}
+
+#[test]
+fn a_leave_deletes_the_unread_messages_too() {
+    let owner_w = EthWallet::generate();
+    let relay = TestRelay::spawn(owner_w.address());
+    let mut owner = member(&relay, owner_w);
+    let gid = owner.create_group("lab").expect("create");
+    let seed = EthWallet::generate().secret_bytes();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    bring_in(&mut owner, gid, &mut bob);
+    owner.send(gid, "unread").expect("send");
+    nap(200);
+    bob.read_ahead(gid).unwrap();
+    assert_eq!(bob.read_ahead.len(), 1);
+    assert_eq!(leave(&mut bob, gid), ok());
+    drop(bob);
+    let mut bob = persistent(&relay, &seed, tmp.path());
+    assert!(bob.read_ahead.is_empty());
+    bring_in(&mut owner, gid, &mut bob);
+    assert!(bob.poll_messages(gid).unwrap().is_empty());
+}
+
+#[test]
+fn a_newer_invitation_replaces_the_older_also_when_all_places_are_taken() {
+    let anchor = EthWallet::generate();
+    let relay = TestRelay::spawn(anchor.address());
+    let mut bob = member(&relay, EthWallet::generate());
+    let mut crowd = RawInviter::new(&relay);
+    for n in 0..=255u8 {
+        crowd.register(GroupId([n; 32]));
+        crowd.invite(GroupId([n; 32]), bob.owner(), vec![n], Vec::new());
+    }
+    let full = list_until(&mut bob, 256);
+    crowd.invite(GroupId([3; 32]), bob.owner(), b"newer".to_vec(), Vec::new());
+    nap(200);
+    let now = list(&mut bob);
+    assert_eq!(now.len(), 256);
+    assert_eq!(now[255]["group"], full[3]["group"]);
+    assert_ne!(now[255]["id"], full[3]["id"]);
+    assert!(!now.contains(&full[3]));
+}
