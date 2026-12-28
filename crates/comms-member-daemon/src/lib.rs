@@ -889,7 +889,7 @@ impl MemberDaemon {
         };
         self.persist_state()?;
         submit_commit(self.relay.as_mut(), gid, me, epoch, commit, recipients, now)
-            .map_err(|e| self.undo_if_second(gid, before, e))
+            .map_err(|e| self.undo_if_refused(gid, before, e))
     }
 
     /// Tests only: a group made the pre-0.6.0 way (no owner extension).
@@ -1315,8 +1315,9 @@ impl MemberDaemon {
     /// relay is not told to take this member off the group: it may still count them as a member.
     ///
     /// The owner cannot leave while others are in the group: its role would go with it. It
-    /// hands the group over first ([`Self::transfer_ownership`]). If the request cannot be
-    /// sent, this is an error and the member is still in the group.
+    /// hands the group over first ([`Self::transfer_ownership`]). That does not hand over adding
+    /// by address and removing: the relay takes those from whoever made the group. If the request
+    /// cannot be sent, this is an error and the member is still in the group.
     pub fn leave_group(&mut self, gid: GroupId) -> Result<(), DaemonError> {
         let me = self.wallet.address();
         let mut asked_at = None;
@@ -1521,7 +1522,7 @@ impl MemberDaemon {
         self.persist_state()
     }
 
-    /// What [`Self::undo_if_second`] needs to take a Commit back.
+    /// What [`Self::undo_if_refused`] needs to take a Commit back.
     fn before_commit(&self, gid: GroupId) -> Result<BeforeCommit, DaemonError> {
         let g = self
             .groups
@@ -1539,15 +1540,16 @@ impl MemberDaemon {
         })
     }
 
-    /// The relay did not take a Commit that is merged here. If another member's was first, put
-    /// the group back to where it was, so the next poll can follow that one. Returns `error`.
-    fn undo_if_second(
+    /// The relay did not take a Commit that is merged here. If that is certain ([`never_taken`]),
+    /// put the group back to where it was; if another member's Commit was first, the next poll
+    /// follows that one. Returns `error`.
+    fn undo_if_refused(
         &mut self,
         gid: GroupId,
         before: BeforeCommit,
         error: DaemonError,
     ) -> DaemonError {
-        if !matches!(&error, DaemonError::Relay(e) if epoch_taken(e)) {
+        if !matches!(&error, DaemonError::Relay(e) if never_taken(e)) {
             return error;
         }
         self.restore_mls(&before.keys);
@@ -1612,7 +1614,7 @@ impl MemberDaemon {
         let mut held: BTreeSet<[u8; 32]> = self.waiting().map(invitation_id).collect();
         let mut later: BTreeSet<GroupId> = self.waiting().map(|e| e.group_id).collect();
         later.extend(&self.left_at_relay);
-        let from: BTreeSet<(GroupId, WalletAddress)> =
+        let mut from: BTreeSet<(GroupId, WalletAddress)> =
             self.waiting().map(|e| (e.group_id, e.sender)).collect();
         let (left, consumed, dropped) = (&mut self.left_at_relay, &self.consumed, &self.dropped);
         let known = |e: &Envelope, id: &[u8; 32]| {
@@ -1632,6 +1634,7 @@ impl MemberDaemon {
                 let room = !is_member && (replaces || count < INVITATION_CAP);
                 if room {
                     held.insert(id);
+                    from.insert((gid, e.sender));
                     count += usize::from(!replaces);
                 }
                 later.insert(gid);
@@ -1908,7 +1911,7 @@ impl MemberDaemon {
             commit_recipients,
             now,
         )
-        .map_err(|e| self.undo_if_second(gid, before, e))?;
+        .map_err(|e| self.undo_if_refused(gid, before, e))?;
         onboard(
             self.relay.as_mut(),
             gid,
@@ -2536,7 +2539,7 @@ impl MemberDaemon {
         };
         self.relay
             .offboard(gid, owner, member, remove_commit_env, ratchet_tree, now)
-            .map_err(|e| self.undo_if_second(gid, before, DaemonError::Relay(e)))?;
+            .map_err(|e| self.undo_if_refused(gid, before, DaemonError::Relay(e)))?;
         self.persist_state()?;
         Ok(())
     }
@@ -2829,11 +2832,40 @@ fn not_a_member(error: &str) -> bool {
     error.ends_with("not a member of this group")
 }
 
+/// The relay's own words in an error of [`Relay`]: a networked relay's come with a prefix.
+fn relay_said(error: &str) -> &str {
+    error.strip_prefix("server error: ").unwrap_or(error)
+}
+
 /// The relay refused a Commit because the group is past its epoch, so it never took it. (It
 /// answers a Commit it did take with its number again.)
 fn epoch_taken(error: &str) -> bool {
-    error.contains("already has a different accepted commit")
-        || error.contains("non-contiguous commit epoch")
+    let said = relay_said(error);
+    (said.starts_with("epoch ")
+        && said.ends_with(" already has a different accepted commit (first-writer-wins)"))
+        || said.starts_with("non-contiguous commit epoch: ")
+}
+
+/// The relay certainly did not take the Commit this is the answer to: it was not sent, or it was
+/// refused by a check the relay makes before it stores anything. Anything else (a lost answer, a
+/// storage error at the relay) is not certain. The wire carries a refusal only as text, so a
+/// test holds these against the relay's own errors.
+fn never_taken(error: &str) -> bool {
+    let said = relay_said(error);
+    error.starts_with(relay::LINK_DOWN)
+        || epoch_taken(error)
+        || said.starts_with("too many recipients: ")
+        || said.starts_with("ciphertext too large: ")
+        || [
+            "relay is paused",
+            "not authenticated",
+            "session not authenticated (SIWE handshake required)",
+            "actor not authorized for this membership operation",
+            "unknown group",
+            "sender is not a member of the group",
+            "a recipient is not a member of the group",
+        ]
+        .contains(&said)
 }
 
 fn submit_commit(

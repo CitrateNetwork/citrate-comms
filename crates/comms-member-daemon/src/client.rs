@@ -193,9 +193,10 @@ commands:
   invitations                    the invitations that wait; joins nothing
   accept --id <hex>              join by exactly this invitation
   drop --id <hex>                throw this invitation away for good
-  leave --group <hex>            leave a group (an owner transfers it first): the others stop
-                                 listing and addressing this member; the relay may still count
-                                 them as a member of the group
+  leave --group <hex>            leave a group: the others stop listing and addressing this
+                                 member; the relay may still count them as a member. An owner
+                                 hands the group over first; adding by address and removing
+                                 stay with whoever made the group
   redeem --link <invite-link>    self-admit with a citrate://invite?g=..&t=.. link
   send [--group <hex>|auto] (--text <msg> | --stdin)
 env: CITRATE_MEMBER_SOCKET, CITRATE_MEMBER_BEARER_FILE (same as the daemon)";

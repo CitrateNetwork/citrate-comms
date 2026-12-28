@@ -1481,3 +1481,72 @@ fn a_change_while_the_relay_is_paused_changes_nothing() {
     relay.pause(false);
     still_together(&mut owner, &mut carol, gid);
 }
+
+/// What `never_taken` goes by, held against the relay's own errors and the client's wrapping of
+/// them: if one of these texts changes at the relay, this fails.
+#[test]
+fn a_refusal_is_told_from_an_uncertain_answer_by_the_relays_own_words() {
+    use comms_relay::ws::WsError;
+    use comms_relay::RelayError;
+    let over_the_wire = |e: &RelayError| WsError::Server(e.to_string()).to_string();
+    let epochs = [
+        RelayError::EpochAlreadyCommitted { epoch: 7 },
+        RelayError::NonContiguousEpoch {
+            expected: 7,
+            got: 9,
+        },
+    ];
+    let refusals = [
+        RelayError::NotAuthenticated,
+        RelayError::NotAuthorized,
+        RelayError::GroupUnknown,
+        RelayError::NotAMember,
+        RelayError::RecipientNotAMember,
+        RelayError::TooManyRecipients { count: 2, max: 1 },
+        RelayError::CiphertextTooLarge { size: 2, max: 1 },
+    ];
+    for e in epochs.iter().chain(&refusals) {
+        assert!(never_taken(&e.to_string()), "{e}");
+        assert!(never_taken(&over_the_wire(e)), "{e}");
+    }
+    for e in &epochs {
+        assert!(epoch_taken(&e.to_string()) && epoch_taken(&over_the_wire(e)), "{e}");
+    }
+    for e in &refusals {
+        assert!(!epoch_taken(&over_the_wire(e)), "{e}");
+    }
+    // The relay may have stored the Commit before it met one of these, or the answer is lost.
+    let corrupt = RelayError::CorruptKey;
+    for uncertain in [
+        corrupt.to_string(),
+        over_the_wire(&corrupt),
+        WsError::Closed.to_string(),
+        WsError::Protocol("expected Ack").to_string(),
+        "the relay did not answer within 3000 ms; reconnecting".to_string(),
+        "server error: store: unknown group".to_string(),
+    ] {
+        assert!(!never_taken(&uncertain), "{uncertain}");
+    }
+}
+
+/// The refusals the relay's socket layer words itself, as they really arrive.
+#[test]
+fn what_a_paused_relay_or_an_unknown_caller_is_told_counts_as_a_refusal() {
+    let w = EthWallet::generate();
+    let relay = TestRelay::spawn(w.address());
+    let mut link = WsRelay::connect_insecure(&relay.url).expect("connect");
+    let mut commit = || {
+        let (gid, me) = (GroupId([1; 32]), w.address());
+        match submit_commit(&mut link, gid, me, 1, b"c".to_vec(), vec![], wall_ms()) {
+            Err(DaemonError::Relay(e)) => e,
+            other => panic!("not refused: {other:?}"),
+        }
+    };
+    let e = commit();
+    assert_eq!(relay_said(&e), "not authenticated");
+    assert!(never_taken(&e));
+    relay.pause(true);
+    let e = commit();
+    assert_eq!(relay_said(&e), "relay is paused");
+    assert!(never_taken(&e));
+}

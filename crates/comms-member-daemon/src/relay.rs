@@ -396,6 +396,9 @@ impl Default for WsTiming {
     }
 }
 
+/// How every error of an op begins that was not sent, because there was no link to send it on.
+pub(crate) const LINK_DOWN: &str = "the relay link is down and redialing";
+
 /// One fetch reads what was pushed for at most this long, so a busy group cannot hold up the
 /// caller. The rest stays in line for the next fetch.
 const FETCH_LIMIT: Duration = Duration::from_millis(500);
@@ -514,8 +517,8 @@ impl WsRelay {
         match &s.client {
             Some(c) if c.is_alive() => Ok(c.clone()),
             _ => Err(match &s.last_error {
-                Some(e) => format!("the relay link is down and redialing ({e})"),
-                None => "the relay link is down and redialing".to_string(),
+                Some(e) => format!("{LINK_DOWN} ({e})"),
+                None => LINK_DOWN.to_string(),
             }),
         }
     }
