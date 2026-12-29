@@ -380,6 +380,20 @@ impl Default for WsTiming {
     }
 }
 
+impl WsTiming {
+    /// Longer op timeout for frames carrying a ratchet tree (`onboard`, `publish_invite`,
+    /// ~40 KB for a 100-member group — comms #60 P2-2).
+    pub fn large_op_timeout(&self) -> Duration {
+        self.op_timeout.saturating_mul(4)
+    }
+
+    /// How long a reconnected session must stay up before resetting the backoff ceiling
+    /// (comms #60 P2-1: prevents a slow relay from resetting backoff on KeyPackage republish).
+    pub fn stable_session(&self) -> Duration {
+        self.reconnect_min.saturating_mul(5)
+    }
+}
+
 /// A full-jitter wait: uniform in `[0, ceiling]` from the random `r`. Spreads a fleet-wide redial
 /// (a relay restart, a forced update) instead of every client knocking at the same instant.
 pub fn jittered(ceiling: Duration, r: u64) -> Duration {
@@ -399,7 +413,10 @@ struct Shared {
     client: Option<Arc<RelayClient>>,
     /// Installed by the supervisor; the daemon has not republished its KeyPackage on it yet.
     fresh: bool,
-    /// Backoff ceiling for the next failure. Reset only once a session is fully up.
+    /// When the current live link was established (comms #60 P2-1).
+    connected_at: Option<Instant>,
+    /// Backoff ceiling for the next failure. Reset only once a session stays up past
+    /// `WsTiming::stable_session()`.
     delay: Duration,
     next_dial: Option<Instant>,
     failures: u32,
@@ -417,10 +434,22 @@ impl Shared {
             Some(r) => jittered(self.delay, r),
             None => self.delay,
         };
+        self.connected_at = None;
         self.next_dial = Some(Instant::now() + wait);
         self.delay = (self.delay * 2).min(timing.reconnect_max);
         self.failures = self.failures.saturating_add(1);
         self.last_error = Some(why);
+    }
+
+    /// Reset backoff only once the current session has stayed up past `stable_session()`.
+    fn maybe_reset_backoff(&mut self, timing: &WsTiming) {
+        if self
+            .connected_at
+            .is_some_and(|since| since.elapsed() >= timing.stable_session())
+        {
+            self.delay = timing.reconnect_min;
+            self.failures = 0;
+        }
     }
 }
 
@@ -436,8 +465,8 @@ fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// A background supervisor (on this relay's runtime) redials a dropped link with full-jitter
 /// exponential backoff and signs in again with the [`SessionSigner`], so no request ever waits on a
 /// redial: ops on a down link fail at once, and `relayStatus` answers from the current state. The
-/// daemon republishes its KeyPackage on the next op ([`Relay::take_fresh_session`]); only then does
-/// the backoff start again from its minimum.
+/// daemon republishes its KeyPackage on the next op ([`Relay::take_fresh_session`]); backoff
+/// resets once the session has stayed up past [`WsTiming::stable_session`].
 pub struct WsRelay {
     rt: Runtime,
     shared: Arc<Mutex<Shared>>,
@@ -466,6 +495,7 @@ impl WsRelay {
         let shared = Arc::new(Mutex::new(Shared {
             client: Some(Arc::new(client)),
             fresh: false,
+            connected_at: Some(Instant::now()),
             delay: timing.reconnect_min,
             next_dial: None,
             failures: 0,
@@ -501,32 +531,57 @@ impl WsRelay {
     }
 
     /// Run one relay op on the live link, bounded by `op_timeout`. A timeout or a closed socket
-    /// retires the link, so a late answer is never read as the reply to the next request; the
-    /// supervisor then redials.
+    /// retires the link and schedules a jittered redial (comms #60 P2-1), so a late answer is
+    /// never read as the reply to the next request and a slow relay does not trigger an immediate
+    /// reconnect storm.
     fn call<T, Fut>(&self, op: impl FnOnce(Arc<RelayClient>) -> Fut) -> Result<T, String>
+    where
+        Fut: std::future::Future<Output = Result<T, comms_wire::WsError>>,
+    {
+        self.call_with_timeout(self.timing.op_timeout, op)
+    }
+
+    /// Same as [`Self::call`] with an explicit timeout (used by ratchet-tree ops `onboard` and
+    /// `publish_invite`, comms #60 P2-2).
+    fn call_with_timeout<T, Fut>(
+        &self,
+        limit: Duration,
+        op: impl FnOnce(Arc<RelayClient>) -> Fut,
+    ) -> Result<T, String>
     where
         Fut: std::future::Future<Output = Result<T, comms_wire::WsError>>,
     {
         let c = self.client()?;
         let fut = op(c.clone());
-        let limit = self.timing.op_timeout;
         match self
             .rt
             .block_on(async move { tokio::time::timeout(limit, fut).await })
         {
-            Ok(Ok(v)) => Ok(v),
+            Ok(Ok(v)) => {
+                lock(&self.shared).maybe_reset_backoff(&self.timing);
+                Ok(v)
+            }
             Ok(Err(e)) => {
                 if matches!(e, comms_wire::WsError::Closed) {
                     c.mark_dead();
+                    let mut s = lock(&self.shared);
+                    s.client = None;
+                    s.fresh = false;
+                    s.back_off(e.to_string(), &self.timing);
                 }
                 Err(e.to_string())
             }
             Err(_) => {
                 c.mark_dead();
-                Err(format!(
+                let msg = format!(
                     "the relay did not answer within {} ms; reconnecting",
                     limit.as_millis()
-                ))
+                );
+                let mut s = lock(&self.shared);
+                s.client = None;
+                s.fresh = false;
+                s.back_off(msg.clone(), &self.timing);
+                Err(msg)
             }
         }
     }
@@ -610,6 +665,7 @@ async fn supervise(
                     old.mark_dead();
                 }
                 s.fresh = true;
+                s.connected_at = Some(Instant::now());
                 s.next_dial = None;
                 eprintln!("comms-member-daemon: relay redialed and signed in");
             }
@@ -649,9 +705,8 @@ impl Relay for WsRelay {
     }
     fn session_ready(&mut self) {
         let mut s = lock(&self.shared);
-        s.delay = self.timing.reconnect_min;
-        s.failures = 0;
         s.last_error = None;
+        s.maybe_reset_backoff(&self.timing);
     }
     fn mark_down(&mut self, why: &str) {
         let mut s = lock(&self.shared);
@@ -745,7 +800,9 @@ impl Relay for WsRelay {
         ratchet_tree: Vec<u8>,
         _now: u64,
     ) -> Result<(), String> {
-        self.call(move |c| async move { c.onboard(gid, joiner, None, welcome, ratchet_tree).await })
+        self.call_with_timeout(self.timing.large_op_timeout(), move |c| async move {
+            c.onboard(gid, joiner, None, welcome, ratchet_tree).await
+        })
     }
     fn publish_invite(
         &mut self,
@@ -757,7 +814,7 @@ impl Relay for WsRelay {
     ) -> Result<(), String> {
         // The relay binds the inviter to the authenticated WS session, so `_inviter` is
         // not sent — the session principal is authoritative (FWA-C11-01 pattern).
-        self.call(move |c| async move {
+        self.call_with_timeout(self.timing.large_op_timeout(), move |c| async move {
             c.publish_invite(gid, token_hash, group_info, expires_at)
                 .await
         })
@@ -816,10 +873,76 @@ impl Relay for WsRelay {
         ratchet_tree: Vec<u8>,
         _now: u64,
     ) -> Result<u64, String> {
-        self.call(move |c| async move {
+        self.call_with_timeout(self.timing.large_op_timeout(), move |c| async move {
             c.offboard(gid, removed, None, remove_commit, ratchet_tree)
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod backoff_unit_tests {
+    use super::*;
+
+    #[test]
+    fn back_off_calls_jittered_and_reset_requires_stable_session() {
+        let timing = WsTiming {
+            reconnect_min: Duration::from_secs(1),
+            reconnect_max: Duration::from_secs(60),
+            ..WsTiming::default()
+        };
+        let mut saw_strictly_below_ceiling = false;
+        for _ in 0..32 {
+            let mut s = Shared {
+                client: None,
+                fresh: false,
+                connected_at: None,
+                delay: Duration::from_secs(10),
+                next_dial: None,
+                failures: 0,
+                last_error: None,
+            };
+            let before = Instant::now();
+            s.back_off("timeout".into(), &timing);
+            let wait = s
+                .next_dial
+                .expect("next_dial set")
+                .saturating_duration_since(before);
+            assert!(
+                wait <= Duration::from_secs(10),
+                "wait exceeded ceiling: {wait:?}"
+            );
+            if wait < Duration::from_millis(9_500) {
+                saw_strictly_below_ceiling = true;
+            }
+            assert_eq!(s.delay, Duration::from_secs(20), "ceiling doubled");
+            assert_eq!(s.failures, 1);
+        }
+        assert!(
+            saw_strictly_below_ceiling,
+            "Shared::back_off must jitter wait below ceiling"
+        );
+
+        // Fresh reconnect (connected_at = now) must NOT reset backoff immediately.
+        let mut s = Shared {
+            client: None,
+            fresh: false,
+            connected_at: Some(Instant::now()),
+            delay: Duration::from_secs(8),
+            next_dial: None,
+            failures: 3,
+            last_error: None,
+        };
+        s.maybe_reset_backoff(&timing);
+        assert_eq!(s.delay, Duration::from_secs(8));
+        assert_eq!(s.failures, 3);
+
+        // Once connected_at is older than stable_session(), backoff resets cleanly.
+        s.connected_at =
+            Instant::now().checked_sub(timing.stable_session() + Duration::from_secs(1));
+        s.maybe_reset_backoff(&timing);
+        assert_eq!(s.delay, timing.reconnect_min);
+        assert_eq!(s.failures, 0);
     }
 }
 
