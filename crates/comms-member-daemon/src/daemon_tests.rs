@@ -1157,3 +1157,241 @@ fn capacity_is_not_a_generic_publication_error() {
         assert!(!crate::directory_full(message));
     }
 }
+
+/// Test relay wrapper for comms#102: serves a scripted queue of KeyPackages from
+/// `take_key_package_for` (ignoring the requested `suite`, like a pre-#86 FIFO relay, or repeating
+/// a mismatched package forever to prove the retry bound).
+struct ScriptedKpRelay {
+    inner: crate::relay::InProcessRelay,
+    queue: std::collections::VecDeque<comms_proto::KeyPackagePublication>,
+    repeat_last: bool,
+    takes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::relay::Relay for ScriptedKpRelay {
+    fn issue_challenge(&mut self, now: u64) -> Result<String, String> {
+        self.inner.issue_challenge(now)
+    }
+    fn authenticate(
+        &mut self,
+        msg: &comms_core::identity::SiweMessage,
+        sig: &[u8; 65],
+        now: u64,
+    ) -> Result<(), String> {
+        self.inner.authenticate(msg, sig, now)
+    }
+    fn publish_key_package(
+        &mut self,
+        pubn: comms_proto::KeyPackagePublication,
+        now: u64,
+    ) -> Result<(), String> {
+        self.inner.publish_key_package(pubn, now)
+    }
+    fn take_key_package(
+        &mut self,
+        wallet: &WalletAddress,
+    ) -> Result<Option<comms_proto::KeyPackagePublication>, String> {
+        self.inner.take_key_package(wallet)
+    }
+    fn take_key_package_for(
+        &mut self,
+        _wallet: &WalletAddress,
+        _suite: Option<u16>,
+    ) -> Result<Option<comms_proto::KeyPackagePublication>, String> {
+        self.takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.repeat_last {
+            return Ok(self.queue.front().cloned());
+        }
+        Ok(self.queue.pop_front())
+    }
+    fn submit_claim(
+        &mut self,
+        submitter: WalletAddress,
+        submission: comms_proto::ClaimSubmission,
+    ) -> Result<(), String> {
+        self.inner.submit_claim(submitter, submission)
+    }
+    fn poll_claims(
+        &mut self,
+        poller: WalletAddress,
+        token_hash: [u8; 32],
+    ) -> Result<Vec<comms_proto::ClaimSubmission>, String> {
+        self.inner.poll_claims(poller, token_hash)
+    }
+    fn register_group(&mut self, gid: GroupId, owner: WalletAddress, now: u64) -> Result<(), String> {
+        self.inner.register_group(gid, owner, now)
+    }
+    fn submit_as(&mut self, sender: WalletAddress, env: Envelope, now: u64) -> Result<u64, String> {
+        self.inner.submit_as(sender, env, now)
+    }
+    fn onboard(
+        &mut self,
+        gid: GroupId,
+        admin: WalletAddress,
+        joiner: WalletAddress,
+        welcome: Envelope,
+        ratchet_tree: Vec<u8>,
+        now: u64,
+    ) -> Result<(), String> {
+        self.inner.onboard(gid, admin, joiner, welcome, ratchet_tree, now)
+    }
+    fn fetch(&mut self, wallet: &WalletAddress) -> Vec<Envelope> {
+        self.inner.fetch(wallet)
+    }
+    fn publish_invite(
+        &mut self,
+        inviter: WalletAddress,
+        gid: GroupId,
+        token_hash: [u8; 32],
+        group_info: Vec<u8>,
+        expires_at: u64,
+    ) -> Result<(), String> {
+        self.inner
+            .publish_invite(inviter, gid, token_hash, group_info, expires_at)
+    }
+    fn revoke_invite(
+        &mut self,
+        caller: WalletAddress,
+        token_hash: [u8; 32],
+        report_used: bool,
+    ) -> Result<(), String> {
+        self.inner.revoke_invite(caller, token_hash, report_used)
+    }
+    fn redeem_invite(
+        &mut self,
+        joiner: WalletAddress,
+        gid: GroupId,
+        token: Vec<u8>,
+        key_package: Vec<u8>,
+        now: u64,
+    ) -> Result<(Vec<u8>, u64), String> {
+        self.inner.redeem_invite(joiner, gid, token, key_package, now)
+    }
+    fn ratchet_tree(&mut self, gid: GroupId) -> Result<Option<Vec<u8>>, String> {
+        self.inner.ratchet_tree(gid)
+    }
+    fn group_members(&mut self, gid: GroupId) -> Result<Option<Vec<WalletAddress>>, String> {
+        self.inner.group_members(gid)
+    }
+    fn offboard(
+        &mut self,
+        gid: GroupId,
+        admin: WalletAddress,
+        removed: WalletAddress,
+        remove_commit: Envelope,
+        ratchet_tree: Vec<u8>,
+        now: u64,
+    ) -> Result<u64, String> {
+        self.inner
+            .offboard(gid, admin, removed, remove_commit, ratchet_tree, now)
+    }
+}
+
+#[test]
+fn add_member_skips_mismatched_key_packages_and_uses_the_matching_pq_one() {
+    let domain = "relay.test";
+    let owner_w = EthWallet::generate();
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+
+    let mut inner = crate::relay::InProcessRelay::new(domain, owner_w.address()).expect("relay");
+    login(&mut inner, &bob_w, domain, 2000).expect("bob login");
+    publish_kp(&mut inner, &bob_w, &bob_m, domain, 2001).expect("bob classic kp");
+    publish_kp_for(&mut inner, &bob_w, &bob_m, domain, 2002, Suite::Pq).expect("bob pq kp");
+    let classic = inner.take_key_package(&bob_w.address()).expect("relay").expect("classic");
+    let pq = inner
+        .take_key_package_for(&bob_w.address(), Some(comms_core::kp_header::PQ_SUITE))
+        .expect("relay")
+        .expect("pq");
+
+    let takes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let relay = ScriptedKpRelay {
+        inner,
+        queue: std::collections::VecDeque::from([classic, pq]),
+        repeat_last: false,
+        takes: takes.clone(),
+    };
+    let mut owner =
+        MemberDaemon::new_with_relay(owner_w, Box::new(relay), domain, 1000).expect("owner up");
+    owner.enable_pq_mls().expect("pq on");
+    let gid = owner.create_group("deals").expect("create");
+
+    let add = owner.add_member(gid, bob_w.address()).expect("add bob after skipping classic");
+    assert_eq!(takes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let bob_g = bob_m.join(&add.welcome, &add.ratchet_tree).expect("bob joins");
+    assert_eq!(bob_g.ciphersuite(), comms_core::kp_header::PQ_SUITE);
+}
+
+#[test]
+fn add_member_returns_key_package_suite_mismatch_when_only_wrong_suite_is_served() {
+    let domain = "relay.test";
+    let owner_w = EthWallet::generate();
+    let relay = FlakySubmitRelay {
+        inner: crate::relay::InProcessRelay::new(domain, owner_w.address()).expect("relay"),
+        fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        lie_about_suite: true,
+    };
+    let mut owner =
+        MemberDaemon::new_with_relay(owner_w, Box::new(relay), domain, 1000).expect("owner up");
+    owner.enable_pq_mls().expect("pq on");
+    let gid = owner.create_group("deals").expect("create");
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+    {
+        let relay = owner.relay_mut();
+        login(relay, &bob_w, domain, 2000).expect("bob login");
+        publish_kp(relay, &bob_w, &bob_m, domain, 2001).expect("bob classic kp");
+    }
+    let err = owner.add_member(gid, bob_w.address()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonError::KeyPackageSuiteMismatch {
+                expected: comms_core::kp_header::PQ_SUITE,
+                got: Some(comms_core::suite_policy::CLASSIC_SUITE),
+                ..
+            }
+        ),
+        "expected KeyPackageSuiteMismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn add_member_bounds_retries_when_relay_keeps_serving_wrong_suite() {
+    let domain = "relay.test";
+    let owner_w = EthWallet::generate();
+    let bob_w = EthWallet::generate();
+    let bob_m = MlsMember::new(&bob_w.address().0).expect("bob mls");
+
+    let mut inner = crate::relay::InProcessRelay::new(domain, owner_w.address()).expect("relay");
+    login(&mut inner, &bob_w, domain, 2000).expect("bob login");
+    publish_kp(&mut inner, &bob_w, &bob_m, domain, 2001).expect("bob classic kp");
+    let classic = inner.take_key_package(&bob_w.address()).expect("relay").expect("classic");
+
+    let takes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let relay = ScriptedKpRelay {
+        inner,
+        queue: std::collections::VecDeque::from([classic]),
+        repeat_last: true,
+        takes: takes.clone(),
+    };
+    let mut owner =
+        MemberDaemon::new_with_relay(owner_w, Box::new(relay), domain, 1000).expect("owner up");
+    owner.enable_pq_mls().expect("pq on");
+    let gid = owner.create_group("deals").expect("create");
+
+    let err = owner.add_member(gid, bob_w.address()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonError::KeyPackageSuiteMismatch {
+                expected: comms_core::kp_header::PQ_SUITE,
+                got: Some(comms_core::suite_policy::CLASSIC_SUITE),
+                ..
+            }
+        ),
+        "expected KeyPackageSuiteMismatch, got {err:?}"
+    );
+    let n = takes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(n > 1 && n <= MAX_KP_SUITE_TAKES, "expected bounded retries, took {n}");
+}
