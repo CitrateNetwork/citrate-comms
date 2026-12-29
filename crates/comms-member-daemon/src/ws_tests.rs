@@ -1423,6 +1423,175 @@ fn backoff_waits_are_full_jitter_under_the_ceiling() {
     assert_eq!(jittered(Duration::ZERO, 99), Duration::ZERO);
 }
 
+// comms #60 (P2-1, P2-2, P2-3):
+// 1. A slow relay timing out an op sets a jittered redial backoff rather than redialing at once.
+// 2. Ratchet-tree ops (`publish_invite` / `onboard`) get a longer timeout than regular ops.
+// 3. A relay that accepts sign-in but refuses KeyPackage republish keeps backing off.
+#[test]
+fn ratchet_tree_ops_get_a_longer_timeout_than_regular_ops() {
+    // Relay answers every request after 180 ms (past 100 ms op_timeout, well under 4x large_op_timeout).
+    use comms_wire::{ClientFrame, ServerFrame};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as M;
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let delay = Duration::from_millis(180);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            addr_tx.send(l.local_addr().expect("addr")).expect("send");
+            while let Ok((stream, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                    let _ = ws
+                        .send(M::Binary(
+                            comms_proto::canonical::to_vec(&ServerFrame::Challenge {
+                                nonce: "init".into(),
+                            })
+                            .expect("enc"),
+                        ))
+                        .await;
+                    while let Some(Ok(M::Binary(bytes))) = ws.next().await {
+                        let Ok(frame) = comms_proto::canonical::from_slice::<ClientFrame>(&bytes)
+                        else {
+                            continue;
+                        };
+                        let resp = match frame {
+                            ClientFrame::EnableDeliveryAcks => ServerFrame::Ack { seq: None },
+                            ClientFrame::PublishInvite { .. } => {
+                                tokio::time::sleep(delay).await;
+                                ServerFrame::Ack { seq: None }
+                            }
+                            ClientFrame::Challenge => {
+                                tokio::time::sleep(delay).await;
+                                ServerFrame::Challenge { nonce: "slow".into() }
+                            }
+                            _ => ServerFrame::Ack { seq: None },
+                        };
+                        let _ = ws
+                            .send(M::Binary(comms_proto::canonical::to_vec(&resp).expect("enc")))
+                            .await;
+                    }
+                });
+            }
+        });
+    });
+    let url = format!("ws://{}", addr_rx.recv().expect("bound"));
+    let timing = WsTiming {
+        op_timeout: Duration::from_millis(100),
+        ..fast()
+    };
+    let mut relay = WsRelay::connect_insecure_with(&url, timing).expect("connect");
+    let me = EthWallet::generate().address();
+    // Ratchet-tree carrying PublishInvite succeeds despite exceeding regular op_timeout (100 ms).
+    relay
+        .publish_invite(me, GroupId([0x60; 32]), [0x11; 32], vec![0u8; 64], 9_999_999)
+        .expect("publish_invite must get a longer timeout than op_timeout");
+    // Regular Challenge still respects op_timeout (100 ms) and retires with backoff.
+    let err = relay.issue_challenge(0).expect_err("regular op times out");
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(
+        relay.link_status().failures >= 1,
+        "op timeout must record a failure and engage jittered backoff"
+    );
+}
+
+#[test]
+fn a_relay_that_accepts_sign_in_but_refuses_keypackage_republish_keeps_backing_off() {
+    use comms_wire::{ClientFrame, ServerFrame};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::Message as M;
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let w = EthWallet::generate();
+    let w_addr = w.address();
+    let kp_calls = Arc::new(AtomicUsize::new(0));
+    let kp_calls_srv = Arc::clone(&kp_calls);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            addr_tx.send(l.local_addr().expect("addr")).expect("send");
+            while let Ok((stream, _)) = l.accept().await {
+                let kp_calls = Arc::clone(&kp_calls_srv);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                    let _ = ws
+                        .send(M::Binary(
+                            comms_proto::canonical::to_vec(&ServerFrame::Challenge {
+                                nonce: "n0".into(),
+                            })
+                            .expect("enc"),
+                        ))
+                        .await;
+                    while let Some(Ok(M::Binary(bytes))) = ws.next().await {
+                        let Ok(frame) = comms_proto::canonical::from_slice::<ClientFrame>(&bytes)
+                        else {
+                            continue;
+                        };
+                        let resp = match frame {
+                            ClientFrame::Challenge => {
+                                ServerFrame::Challenge { nonce: "n1".into() }
+                            }
+                            ClientFrame::Authenticate { .. } => {
+                                ServerFrame::Authenticated { address: w_addr }
+                            }
+                            ClientFrame::PublishKeyPackage(_) => {
+                                // Startup publishes PQ + classic KPs (2 calls); refuse republish after reconnect.
+                                if kp_calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                                    ServerFrame::Ack { seq: None }
+                                } else {
+                                    ServerFrame::Error {
+                                        message: "key package directory unavailable".into(),
+                                    }
+                                }
+                            }
+                            _ => ServerFrame::Ack { seq: None },
+                        };
+                        let _ = ws
+                            .send(M::Binary(comms_proto::canonical::to_vec(&resp).expect("enc")))
+                            .await;
+                    }
+                });
+            }
+        });
+    });
+    let url = format!("ws://{}", addr_rx.recv().expect("bound"));
+    let timing = WsTiming {
+        reconnect_min: Duration::from_millis(80),
+        reconnect_max: Duration::from_millis(640),
+        ..fast()
+    };
+    let relay = WsRelay::connect_insecure_with(&url, timing).expect("connect");
+    let mut d = MemberDaemon::new_with_relay(w, Box::new(relay), "relay.citrate.ai", 1_000)
+        .expect("new");
+    // Drop the link so the supervisor redials and signs in, then republish is refused.
+    d.relay.mark_down("dropped");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !d.relay.is_connected() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(d.relay.is_connected(), "supervisor redialed and signed in");
+    // Next daemon op runs `ensure_relay()` to republish KeyPackages; relay refuses -> daemon
+    // marks link down and increments failure backoff instead of calling session_ready.
+    d.ensure_relay();
+    let st = d.relay.link_status();
+    assert!(!d.relay.is_connected(), "failed republish must retire the link");
+    assert!(st.failures >= 2, "failure count must keep growing: {st:?}");
+    assert!(
+        st.last_error.as_deref().unwrap_or("").contains("key package"),
+        "expected republish error, got: {:?}",
+        st.last_error
+    );
+}
+
 // ── Owner decision 8: PQ by default, classic refused after the cutoff, mixed versions ──
 
 #[test]
