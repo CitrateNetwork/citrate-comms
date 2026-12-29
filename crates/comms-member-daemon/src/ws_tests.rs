@@ -769,6 +769,43 @@ fn only_the_owner_can_demote_an_admin() {
     assert_eq!(role_of(&carol, gid, c), Some(Role::Member));
 }
 
+#[test]
+fn admin_can_demote_themselves_but_not_another_admin() {
+    // comms #54 (GC-2): an Admin may step down to a lower role themselves (both locally and on
+    // receipt), while demoting a *different* Admin remains owner-only.
+    let (mut owner, mut bob, mut carol, gid) = trio();
+    let (b, c) = (bob.owner(), carol.owner());
+    owner.grant_role(gid, b, Role::Admin, None).expect("bob admin");
+    owner.grant_role(gid, c, Role::Admin, None).expect("carol admin");
+    settle(&mut [&mut bob, &mut carol], gid);
+    assert_eq!(role_of(&owner, gid, b), Some(Role::Admin));
+    assert_eq!(role_of(&carol, gid, b), Some(Role::Admin));
+
+    // Bob steps down to Member himself.
+    bob.grant_role(gid, b, Role::Member, None)
+        .expect("an admin can step down themselves");
+    settle(&mut [&mut owner, &mut carol], gid);
+    assert_eq!(role_of(&bob, gid, b), Some(Role::Member), "bob updated locally");
+    assert_eq!(role_of(&owner, gid, b), Some(Role::Member), "owner accepted bob's step-down");
+    assert_eq!(role_of(&carol, gid, b), Some(Role::Member), "carol accepted bob's step-down");
+    assert!(
+        owner.grant_rejections().is_empty(),
+        "step-down should not be rejected: {:?}",
+        owner.grant_rejections()
+    );
+
+    // Carol (still Admin) still cannot demote another Admin (already tested above), and Bob
+    // (now Member) can no longer grant roles at all.
+    let err = bob
+        .grant_role(gid, c, Role::Member, None)
+        .expect_err("stepped-down admin loses AssignRole");
+    assert!(
+        err.to_string().contains("only the owner demotes an Admin")
+            || err.to_string().contains("cannot grant"),
+        "{err}"
+    );
+}
+
 
 // ── comms #51 item 1: a resent envelope is dropped, not decrypted twice ──
 

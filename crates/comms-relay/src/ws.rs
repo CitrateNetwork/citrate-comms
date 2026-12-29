@@ -304,6 +304,24 @@ impl RelayServer {
     ) {
         let out_tx = &conn.tx;
         let now = now_ms();
+        // comms #54 (GC-1): once a newer connection of the same wallet supersedes this one,
+        // refuse any in-flight frame that was already read before the close signal was observed.
+        if let Some(addr) = *authed {
+            if !matches!(
+                frame,
+                ClientFrame::Challenge | ClientFrame::Authenticate { .. }
+            ) {
+                let is_current = self
+                    .registry
+                    .lock()
+                    .await
+                    .get(&addr)
+                    .is_some_and(|cur| cur.sid == conn.sid);
+                if !is_current {
+                    return send_err(out_tx, "session superseded");
+                }
+            }
+        }
         // Pause gate: while paused, reject new mutating operations (reads still work).
         let mutating = matches!(
             frame,
@@ -811,6 +829,108 @@ mod tests {
         .await
         .unwrap_or(false);
         assert!(closed, "the relay must close the superseded socket");
+    }
+
+    #[tokio::test]
+    async fn a_frame_dispatched_after_supersede_is_refused() {
+        // comms #54 (GC-1): a frame the old connection already read before seeing its close
+        // signal must be refused once a newer session owns the wallet in the registry.
+        use comms_core::identity::EthWallet;
+        let bob = EthWallet::generate();
+        let svc = DeliveryService::new("relay.citrate.ai", bob.address(), 0).unwrap();
+        let server = RelayServer::new(svc);
+
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        let old_conn = Conn {
+            sid: 1,
+            tx: old_tx,
+            close: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut old_authed = None;
+        let mut old_acks = false;
+        let nonce1 = server.service.lock().await.issue_challenge(now_ms());
+        let msg1 = siwe_for(&bob, "relay.citrate.ai", nonce1);
+        let sig1 = bob.sign_siwe(&msg1);
+        server
+            .dispatch(
+                ClientFrame::Authenticate {
+                    message: msg1,
+                    signature: sig1.to_vec(),
+                },
+                &old_conn,
+                &mut old_authed,
+                &mut old_acks,
+            )
+            .await;
+        assert!(matches!(
+            old_rx.try_recv(),
+            Ok(ServerFrame::Authenticated { .. })
+        ));
+
+        // Same wallet signs in on a newer connection, superseding sid 1.
+        let (new_tx, mut new_rx) = mpsc::unbounded_channel();
+        let new_conn = Conn {
+            sid: 2,
+            tx: new_tx,
+            close: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut new_authed = None;
+        let mut new_acks = false;
+        let nonce2 = server.service.lock().await.issue_challenge(now_ms());
+        let msg2 = siwe_for(&bob, "relay.citrate.ai", nonce2);
+        let sig2 = bob.sign_siwe(&msg2);
+        server
+            .dispatch(
+                ClientFrame::Authenticate {
+                    message: msg2,
+                    signature: sig2.to_vec(),
+                },
+                &new_conn,
+                &mut new_authed,
+                &mut new_acks,
+            )
+            .await;
+        assert!(matches!(
+            new_rx.try_recv(),
+            Ok(ServerFrame::Authenticated { .. })
+        ));
+
+        // An in-flight stateful frame dispatched on the superseded connection is refused
+        // and mutates no relay state.
+        let gid = GroupId([0x54; 32]);
+        server
+            .dispatch(
+                ClientFrame::RegisterGroup { group_id: gid },
+                &old_conn,
+                &mut old_authed,
+                &mut old_acks,
+            )
+            .await;
+        match old_rx.try_recv() {
+            Ok(ServerFrame::Error { message }) => {
+                assert!(
+                    message.contains("superseded"),
+                    "expected superseded error, got: {message}"
+                );
+            }
+            other => panic!("expected Error for superseded frame, got: {other:?}"),
+        }
+        assert!(
+            server.service.lock().await.group_members(&gid).is_none(),
+            "superseded frame must not mutate relay state"
+        );
+
+        // The newer session still works normally.
+        server
+            .dispatch(
+                ClientFrame::RegisterGroup { group_id: gid },
+                &new_conn,
+                &mut new_authed,
+                &mut new_acks,
+            )
+            .await;
+        assert!(matches!(new_rx.try_recv(), Ok(ServerFrame::Ack { .. })));
+        assert!(server.service.lock().await.group_members(&gid).is_some());
     }
 
     #[tokio::test]
